@@ -129,15 +129,32 @@ static void mca_allocator_basic_combine_next(mca_allocator_basic_module_t *modul
 }
 
 /**
+ * How far in front of a segment the block has to start for the buffer, which comes after the
+ * size_t header, to be aligned. Anything up to the size_t alignment is already met by blocks
+ * that are multiples of sizeof(size_t) in size and in address.
+ */
+static size_t mca_allocator_basic_lead(const unsigned char *addr, size_t align)
+{
+    size_t offset;
+
+    if (align <= sizeof(size_t)) {
+        return 0;
+    }
+    offset = ((uintptr_t) addr + sizeof(size_t)) & (align - 1);
+    return (0 == offset) ? 0 : align - offset;
+}
+
+/**
  * Accepts a request for memory in a specific region defined by the
  * mca_allocator_basic_options_t struct and returns a pointer to memory in that
  * region or NULL if there was an error
  *
  * @param mem A pointer to the appropriate struct for the area of memory.
  * @param size The size of the requested area of memory
+ * @param align The alignment of the area, zero or a power of two
  *
  * @retval Pointer to the area of memory if the allocation was successful
- * @retval NULL if the allocation was unsuccessful
+ * @retval NULL if the allocation was unsuccessful, or the alignment is not valid
  */
 
 void *mca_allocator_basic_alloc(mca_allocator_base_module_t *base, size_t size, size_t align)
@@ -145,7 +162,13 @@ void *mca_allocator_basic_alloc(mca_allocator_base_module_t *base, size_t size, 
     mca_allocator_basic_module_t *module = (mca_allocator_basic_module_t *) base;
     mca_allocator_basic_segment_t *seg;
     unsigned char *addr;
-    size_t allocated_size;
+    size_t allocated_size, lead;
+
+    /* The alignment is zero, for none, or a power of two */
+    if (0 != (align & (align - 1))) {
+        return NULL;
+    }
+
     OPAL_THREAD_LOCK(&module->seg_lock);
 
     /* add the size of the header into the amount we need to request */
@@ -154,45 +177,80 @@ void *mca_allocator_basic_alloc(mca_allocator_base_module_t *base, size_t size, 
     size += sizeof(size_t) - (size & (sizeof(size_t) - 1));
     /* search the list for a segment of the required size */
     OPAL_LIST_FOREACH (seg, &module->seg_list, mca_allocator_basic_segment_t) {
-        /* split the segment */
-        if (seg->seg_size > size) {
-            addr = seg->seg_addr;
-            seg->seg_addr += size;
-            seg->seg_size -= size;
-            OPAL_THREAD_UNLOCK(&module->seg_lock);
-            *(size_t *) addr = size;
-            return addr + sizeof(size_t);
-        } else if (seg->seg_size == size) {
-            addr = seg->seg_addr;
-            opal_list_remove_item(&module->seg_list, (opal_list_item_t *) seg);
-            opal_free_list_return(&module->seg_descriptors, (opal_free_list_item_t *) seg);
-            OPAL_THREAD_UNLOCK(&module->seg_lock);
-            *(size_t *) addr = size;
-            return addr + sizeof(size_t);
+        lead = mca_allocator_basic_lead(seg->seg_addr, align);
+        if (seg->seg_size < lead + size) {
+            continue;
         }
+        addr = seg->seg_addr + lead;
+        if (0 == lead) {
+            /* take the front of the segment, all of it if it is that size */
+            if (seg->seg_size > size) {
+                seg->seg_addr += size;
+                seg->seg_size -= size;
+            } else {
+                opal_list_remove_item(&module->seg_list, (opal_list_item_t *) seg);
+                opal_free_list_return(&module->seg_descriptors, (opal_free_list_item_t *) seg);
+            }
+        } else {
+            /* the segment keeps what is in front of the aligned block, and what is behind
+             * it becomes a segment of its own */
+            size_t tail = seg->seg_size - lead - size;
+            if (0 != tail) {
+                mca_allocator_basic_segment_t *after = (mca_allocator_basic_segment_t *)
+                    opal_free_list_get(&module->seg_descriptors);
+                if (NULL == after) {
+                    OPAL_THREAD_UNLOCK(&module->seg_lock);
+                    return NULL;
+                }
+                after->seg_addr = addr + size;
+                after->seg_size = tail;
+                opal_list_insert_pos(&module->seg_list, opal_list_get_next(seg),
+                                     (opal_list_item_t *) after);
+            }
+            seg->seg_size = lead;
+        }
+        OPAL_THREAD_UNLOCK(&module->seg_lock);
+        *(size_t *) addr = size;
+        return addr + sizeof(size_t);
     }
 
-    /* request additional block */
-    allocated_size = size;
+    /* request additional block, with room to align the buffer in it */
+    allocated_size = size + ((align > sizeof(size_t)) ? align : 0);
     if (NULL
         == (addr = (unsigned char *) module->seg_alloc(module->super.alc_context,
                                                        &allocated_size))) {
         OPAL_THREAD_UNLOCK(&module->seg_lock);
         return NULL;
     }
+    lead = mca_allocator_basic_lead(addr, align);
+    if (allocated_size < lead + size) {
+        OPAL_THREAD_UNLOCK(&module->seg_lock);
+        return NULL;
+    }
 
-    /* create a segment for any extra allocation */
-    if (allocated_size > size) {
+    /* create segments for the space in front of the block and behind it */
+    if (0 != lead) {
         seg = (mca_allocator_basic_segment_t *) opal_free_list_get(&module->seg_descriptors);
         if (NULL == seg) {
             OPAL_THREAD_UNLOCK(&module->seg_lock);
             return NULL;
         }
-        seg->seg_addr = addr + size;
-        seg->seg_size = allocated_size - size;
+        seg->seg_addr = addr;
+        seg->seg_size = lead;
+        opal_list_append(&module->seg_list, (opal_list_item_t *) seg);
+    }
+    if (allocated_size > lead + size) {
+        seg = (mca_allocator_basic_segment_t *) opal_free_list_get(&module->seg_descriptors);
+        if (NULL == seg) {
+            OPAL_THREAD_UNLOCK(&module->seg_lock);
+            return NULL;
+        }
+        seg->seg_addr = addr + lead + size;
+        seg->seg_size = allocated_size - lead - size;
         opal_list_append(&module->seg_list, (opal_list_item_t *) seg);
     }
 
+    addr += lead;
     *(size_t *) addr = size;
     OPAL_THREAD_UNLOCK(&module->seg_lock);
     return addr + sizeof(size_t);
