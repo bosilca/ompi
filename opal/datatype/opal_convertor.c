@@ -64,8 +64,8 @@ static void *opal_convertor_accelerator_memcpy(void *dest, const void *src, size
 {
     int res;
 
-    res = opal_accelerator.mem_copy(MCA_ACCELERATOR_NO_DEVICE_ID,
-                                    MCA_ACCELERATOR_NO_DEVICE_ID, dest, src, size,
+    res = opal_accelerator.mem_copy(convertor->accelerator_dest_dev_id,
+                                    convertor->accelerator_src_dev_id, dest, src, size,
                                     MCA_ACCELERATOR_TRANSFER_UNSPEC);
     if (OPAL_UNLIKELY(OPAL_SUCCESS != res)) {
         opal_output(0, "opal_convertor_accelerator_memcpy: accelerator mem_copy failed "
@@ -89,6 +89,8 @@ static void opal_convertor_construct(opal_convertor_t *convertor)
     convertor->remoteArch = opal_local_arch;
     convertor->flags = OPAL_DATATYPE_FLAG_NO_GAPS | CONVERTOR_COMPLETED;
     convertor->backend = &opal_convertor_backend_cpu;
+    convertor->accelerator_dest_dev_id = MCA_ACCELERATOR_NO_DEVICE_ID;
+    convertor->accelerator_src_dev_id = MCA_ACCELERATOR_NO_DEVICE_ID;
     /* Safe defaults until create/clone/prepare selects the remote architecture: a
      * homogeneous local master so public prepare_for_recv/send on a bare
      * OBJ_CONSTRUCTed convertor can read master->remote_sizes (a copy of the
@@ -616,13 +618,19 @@ size_t opal_convertor_compute_remote_size(opal_convertor_t *pConvertor)
 static void opal_convertor_accelerator_init(opal_convertor_t *convertor, const void *addr)
 {
     uint64_t flags = 0;
-    int dev_id;
+    int dev_id = MCA_ACCELERATOR_NO_DEVICE_ID;
 
     if (opal_accelerator.check_addr(addr, &dev_id, &flags) > 0) {
         convertor->flags |= CONVERTOR_ACCELERATOR;
         /* The default backend is the CPU one; a device buffer needs the synchronous
          * accelerator one. */
         convertor->backend = &opal_convertor_backend_accelerator_sync;
+        /* Remember where the user buffer lives instead of letting every copy rediscover it. */
+        if (convertor->flags & CONVERTOR_SEND) {
+            convertor->accelerator_src_dev_id = dev_id;
+        } else {
+            convertor->accelerator_dest_dev_id = dev_id;
+        }
     }
     if (flags & MCA_ACCELERATOR_FLAGS_UNIFIED_MEMORY) {
         convertor->flags |= CONVERTOR_ACCELERATOR_UNIFIED;
@@ -774,6 +782,8 @@ int opal_convertor_clone(const opal_convertor_t *source, opal_convertor_t *desti
     }
 
     destination->backend = source->backend;
+    destination->accelerator_dest_dev_id = source->accelerator_dest_dev_id;
+    destination->accelerator_src_dev_id = source->accelerator_src_dev_id;
 
     return OPAL_SUCCESS;
 }

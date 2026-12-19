@@ -198,6 +198,14 @@ struct opal_convertor_t {
     dt_stack_t static_stack[DT_STATIC_STACK_SIZE]; /**< local stack for small datatypes */
 
     opal_accelerator_stream_t *stream; /**< accelerator stream for async copy */
+    /**
+     * Devices handed to the accelerator copy routines, from the point of view of the copy: the
+     * side holding the user buffer carries the device id found by check_addr when the convertor
+     * was prepared; the other side (the packed stream, whose location is not known) and every
+     * non-accelerator convertor carry MCA_ACCELERATOR_NO_DEVICE_ID.
+     */
+    int accelerator_dest_dev_id;
+    int accelerator_src_dev_id;
 };
 OPAL_DECLSPEC OBJ_CLASS_DECLARATION(opal_convertor_t);
 
@@ -248,6 +256,8 @@ static inline int opal_convertor_cleanup(opal_convertor_t *convertor)
     convertor->flags = OPAL_DATATYPE_FLAG_NO_GAPS | CONVERTOR_COMPLETED;
     convertor->fPosition = NULL;
     convertor->backend = &opal_convertor_backend_cpu;
+    convertor->accelerator_dest_dev_id = MCA_ACCELERATOR_NO_DEVICE_ID;
+    convertor->accelerator_src_dev_id = MCA_ACCELERATOR_NO_DEVICE_ID;
 
     return OPAL_SUCCESS;
 }
