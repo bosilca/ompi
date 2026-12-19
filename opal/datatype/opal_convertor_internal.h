@@ -64,6 +64,7 @@ void opal_convertor_destroy_masters(void);
  */
 #define OPAL_DATATYPE_ACCELERATOR_SYNC     0 /**< one synchronous device copy per block */
 #define OPAL_DATATYPE_ACCELERATOR_ASYNC    1 /**< async backend: enqueue every copy, wait once in end() */
+#define OPAL_DATATYPE_ACCELERATOR_ASYNC_2D 2 /**< async backend + strided copies as one 2D copy */
 
 extern int opal_datatype_accelerator_async_mode;
 

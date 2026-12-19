@@ -195,11 +195,9 @@ static inline void opal_unpack_accelerator_contiguous_loop(opal_convertor_t *pCo
         /* Iterations are contiguous in device memory: one transfer for the whole run. */
         pConvertor->backend->memcpy_fct(to, from, copy_loops * end_loop->size, pConvertor);
     } else {
-        for (size_t i = 0; i < copy_loops; i++) {
-            pConvertor->backend->memcpy_fct(to, from, end_loop->size, pConvertor);
-            to += loop->extent;
-            from += end_loop->size;
-        }
+        /* Strided iterations: a single 2D transfer when the accelerator offers one. */
+        opal_datatype_accelerator_copy_2d(pConvertor, to, loop->extent, from,
+                                          (ptrdiff_t) end_loop->size, end_loop->size, copy_loops);
     }
 
     *packed += copy_loops * end_loop->size;

@@ -371,7 +371,9 @@ int opal_datatype_register_params(void)
         "opal", "opal", NULL, "datatype_accelerator_async_mode",
         "How pack/unpack of accelerator (device) buffers move data: 0 = one synchronous device "
         "copy per contiguous block; 1 = asynchronous backend (all device copies of a "
-        "pack/unpack call are enqueued on a stream and waited on once, at the end of the call)",
+        "pack/unpack call are enqueued on a stream and waited on once, at the end of the call); "
+        "2 = like 1, and strided (vector-like) copies are issued as a single asynchronous 2D copy "
+        "when the accelerator component supports it",
         MCA_BASE_VAR_TYPE_INT, NULL, 0, 0, OPAL_INFO_LVL_9, MCA_BASE_VAR_SCOPE_LOCAL,
         &opal_datatype_accelerator_async_mode);
     if (0 > ret) {
