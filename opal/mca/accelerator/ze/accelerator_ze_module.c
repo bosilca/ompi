@@ -496,10 +496,12 @@ static int mca_accelerator_ze_memcpy(int dest_dev_id, int src_dev_id, void *dest
         return OPAL_SUCCESS;
     }
 
-    if (MCA_ACCELERATOR_NO_DEVICE_ID == src_dev_id) {
-        dev_id = 0;
-    } else {
+    if (MCA_ACCELERATOR_NO_DEVICE_ID != src_dev_id) {
         dev_id = src_dev_id;
+    } else if (MCA_ACCELERATOR_NO_DEVICE_ID != dest_dev_id) {
+        dev_id = dest_dev_id;
+    } else {
+        dev_id = 0;
     }
 
     if (NULL == opal_accelerator_ze_MemcpyStream[dev_id]) {
