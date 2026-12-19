@@ -44,6 +44,9 @@
 #include "opal/datatype/opal_datatype_pack.h"
 #include "opal/datatype/opal_datatype_unpack.h"
 
+#if OPAL_HAVE_DL_SUPPORT
+#    include <dlfcn.h>
+#endif
 #include <errno.h>
 #include <limits.h>
 #include <math.h>
@@ -84,6 +87,7 @@ typedef struct {
     int commit_description;
     int dump;
     int unpack;
+    int device_memory;
 } benchmark_config_t;
 
 static void print_usage(const char *name)
@@ -95,7 +99,7 @@ static void print_usage(const char *name)
             "          [--datatype-count=N] [--cycles=N] [--trials=N] [--warmups=N]\n"
             "          [--repetitions=N] [--min-work-bytes=N] [--operation=pack|unpack]\n"
             "          [--backend=mpi|current|reference|accelerator|general]\n"
-            "          [--fragment-bytes=N]\n"
+            "          [--fragment-bytes=N] [--device-memory]\n"
             "          [--commit-description] [--dump]\n",
             name);
 }
@@ -173,6 +177,10 @@ static int parse_options(int argc, char **argv, benchmark_config_t *config)
             }
             continue;
         }
+        if (0 == strcmp(argv[i], "--device-memory")) {
+            config->device_memory = 1;
+            continue;
+        }
         if (0 == strcmp(argv[i], "--dump")) {
             config->dump = 1;
             continue;
@@ -219,6 +227,11 @@ static int parse_options(int argc, char **argv, benchmark_config_t *config)
 
     if (config->total_items < config->loop_items) {
         fprintf(stderr, "--loop-items cannot exceed --total-items\n");
+        return -1;
+    }
+    if (config->device_memory && (BENCHMARK_BACKEND_MPI != config->backend)
+        && (BENCHMARK_BACKEND_ACCELERATOR != config->backend)) {
+        fprintf(stderr, "--device-memory requires the mpi or accelerator backend\n");
         return -1;
     }
     if ((4 != config->element_size) && (8 != config->element_size)) {
@@ -876,8 +889,8 @@ static int32_t sweep_reference_unpack(opal_convertor_t *pConvertor, struct iovec
 }
 
 /*
- * CPU memcpy shim carrying the convertor cbmemcpy signature. The accelerator pack/unpack
- * interpreters move every byte through pConvertor->cbmemcpy, so pointing it at plain memcpy runs
+ * CPU convertor backend (plain memcpy, no begin/end). The accelerator pack/unpack
+ * interpreters move every byte through pConvertor->backend->memcpy_fct, so pointing it at plain memcpy runs
  * their descriptor traversal entirely on host memory, without any device transfer or accelerator
  * runtime. This is what lets the "accelerator" backend be exercised and validated on the CPU.
  */
@@ -887,10 +900,12 @@ static void *sweep_host_memcpy(void *dest, const void *src, size_t n, opal_conve
     return memcpy(dest, src, n);
 }
 
+static const opal_convertor_backend_t sweep_host_backend = {NULL, NULL, sweep_host_memcpy, NULL};
+
 /*
  * Prepare a convertor once for the selected backend. Selecting the reference or
  * accelerator backend changes only fAdvance (and, for the accelerator backend,
- * cbmemcpy) after normal convertor preparation. fPosition is left as prepared:
+ * backend) after normal convertor preparation. fPosition is left as prepared:
  * the inlined, accelerator, and general movers share the generic positioner, which
  * is also what rewinds the convertor between timed cycles.
  */
@@ -913,11 +928,19 @@ static int prepare_sweep_convertor(opal_convertor_t *convertor, MPI_Datatype dat
             }
             convertor->fAdvance = sweep_reference_unpack;
         } else if (BENCHMARK_BACKEND_ACCELERATOR == config->backend) {
-            if (opal_generic_inlined_unpack != convertor->fAdvance) {
-                return MPI_ERR_TYPE;
+            if (config->device_memory) {
+                /* Real device buffers: convertor preparation already selected the accelerator
+                 * mover and its device backend; leave both untouched. */
+                if (opal_unpack_accelerator_simple != convertor->fAdvance) {
+                    return MPI_ERR_TYPE;
+                }
+            } else {
+                if (opal_generic_inlined_unpack != convertor->fAdvance) {
+                    return MPI_ERR_TYPE;
+                }
+                convertor->fAdvance = opal_unpack_accelerator_simple;
+                convertor->backend = &sweep_host_backend;
             }
-            convertor->fAdvance = opal_unpack_accelerator_simple;
-            convertor->cbmemcpy = sweep_host_memcpy;
         } else if (BENCHMARK_BACKEND_GENERAL == config->backend) {
             if (opal_generic_inlined_unpack != convertor->fAdvance) {
                 return MPI_ERR_TYPE;
@@ -944,11 +967,19 @@ static int prepare_sweep_convertor(opal_convertor_t *convertor, MPI_Datatype dat
             }
             convertor->fAdvance = sweep_reference_pack;
         } else if (BENCHMARK_BACKEND_ACCELERATOR == config->backend) {
-            if (opal_generic_inlined_pack != convertor->fAdvance) {
-                return MPI_ERR_TYPE;
+            if (config->device_memory) {
+                /* Real device buffers: convertor preparation already selected the accelerator
+                 * mover and its device backend; leave both untouched. */
+                if (opal_pack_accelerator_simple != convertor->fAdvance) {
+                    return MPI_ERR_TYPE;
+                }
+            } else {
+                if (opal_generic_inlined_pack != convertor->fAdvance) {
+                    return MPI_ERR_TYPE;
+                }
+                convertor->fAdvance = opal_pack_accelerator_simple;
+                convertor->backend = &sweep_host_backend;
             }
-            convertor->fAdvance = opal_pack_accelerator_simple;
-            convertor->cbmemcpy = sweep_host_memcpy;
         } else if (BENCHMARK_BACKEND_GENERAL == config->backend) {
             if (opal_generic_inlined_pack != convertor->fAdvance) {
                 return MPI_ERR_TYPE;
@@ -1029,6 +1060,13 @@ static long descriptor_data_elements(const dt_elem_desc_t *desc, size_t start, s
     return elements;
 }
 
+/* Synchronous copy between host and device buffers (either direction, detected by address). */
+static int sweep_copy(void *dest, const void *src, size_t size)
+{
+    return opal_accelerator.mem_copy(MCA_ACCELERATOR_NO_DEVICE_ID, MCA_ACCELERATOR_NO_DEVICE_ID,
+                                     dest, src, size, MCA_ACCELERATOR_TRANSFER_UNSPEC);
+}
+
 /* Dispatch one benchmark iteration while keeping the existing MPI path as the default. */
 static int run_operation_once(MPI_Datatype datatype, const benchmark_config_t *config,
                               opal_convertor_t *convertor, const unsigned char *source,
@@ -1055,6 +1093,9 @@ static int run_benchmark(MPI_Datatype datatype, const benchmark_config_t *config
     MPI_Count datatype_size;
     MPI_Aint lb, datatype_extent;
     unsigned char *source = NULL, *packed = NULL, *reference = NULL, *unpacked = NULL;
+    unsigned char *device_source = NULL, *device_packed = NULL, *device_reference = NULL;
+    unsigned char *device_unpacked = NULL;
+    unsigned char *work_source, *work_packed, *work_reference, *work_unpacked;
     double *samples = NULL;
     opal_convertor_t convertor;
     size_t source_size, packed_size, required_cycles;
@@ -1107,19 +1148,68 @@ static int run_benchmark(MPI_Datatype datatype, const benchmark_config_t *config
         rc = MPI_ERR_TYPE;
         goto out;
     }
-    if (BENCHMARK_BACKEND_MPI != config->backend) {
-        OBJ_CONSTRUCT(&convertor, opal_convertor_t);
-        convertor_live = 1;
-        rc = prepare_sweep_convertor(&convertor, datatype, config, source, unpacked);
-        if (MPI_SUCCESS != rc) {
-            fprintf(stderr, "%s backend failed convertor preparation\n",
-                    benchmark_backend_name(config->backend));
+    /* With --device-memory the timed path runs on accelerator buffers: mirror the host buffers
+     * on the device and, from here on, hand the device pointers to the operation under test.
+     * Results are staged back to the host for validation. */
+    work_source = source;
+    work_packed = packed;
+    work_reference = reference;
+    work_unpacked = unpacked;
+    if (config->device_memory) {
+        if ((OPAL_SUCCESS != opal_accelerator.mem_alloc(MCA_ACCELERATOR_NO_DEVICE_ID,
+                                                        (void **) &device_source, source_size))
+            || (OPAL_SUCCESS != opal_accelerator.mem_alloc(MCA_ACCELERATOR_NO_DEVICE_ID,
+                                                           (void **) &device_packed, packed_size))
+            || (OPAL_SUCCESS != opal_accelerator.mem_alloc(MCA_ACCELERATOR_NO_DEVICE_ID,
+                                                           (void **) &device_reference, packed_size))
+            || (OPAL_SUCCESS != opal_accelerator.mem_alloc(MCA_ACCELERATOR_NO_DEVICE_ID,
+                                                           (void **) &device_unpacked, source_size))) {
+            fprintf(stderr, "--device-memory: accelerator buffer allocation failed (accelerator "
+                            "component: %s)\n",
+                    opal_accelerator_base_selected_component.base_version.mca_component_name);
+            rc = MPI_ERR_NO_MEM;
             goto out;
+        }
+        if ((OPAL_SUCCESS != sweep_copy(device_source, source, source_size))
+            || (OPAL_SUCCESS != sweep_copy(device_reference, reference, packed_size))) {
+            fprintf(stderr, "--device-memory: host to device copy failed\n");
+            rc = MPI_ERR_INTERN;
+            goto out;
+        }
+        work_source = device_source;
+        work_packed = device_packed;
+        work_reference = device_reference;
+        work_unpacked = device_unpacked;
+    }
+    if (BENCHMARK_BACKEND_MPI != config->backend || config->device_memory) {
+        if (BENCHMARK_BACKEND_MPI != config->backend) {
+            OBJ_CONSTRUCT(&convertor, opal_convertor_t);
+            convertor_live = 1;
+            rc = prepare_sweep_convertor(&convertor, datatype, config, work_source, work_unpacked);
+            if (MPI_SUCCESS != rc) {
+                fprintf(stderr, "%s backend failed convertor preparation\n",
+                        benchmark_backend_name(config->backend));
+                goto out;
+            }
         }
         memset(packed, 0, packed_size);
         memset(unpacked, 0, source_size);
-        rc = run_operation_once(datatype, config, &convertor, source, reference, packed, unpacked,
-                                packed_size);
+        if (config->device_memory
+            && ((OPAL_SUCCESS != sweep_copy(device_packed, packed, packed_size))
+                || (OPAL_SUCCESS != sweep_copy(device_unpacked, unpacked, source_size)))) {
+            fprintf(stderr, "--device-memory: host to device copy failed\n");
+            rc = MPI_ERR_INTERN;
+            goto out;
+        }
+        rc = run_operation_once(datatype, config, convertor_live ? &convertor : NULL, work_source,
+                                work_reference, work_packed, work_unpacked, packed_size);
+        if (config->device_memory
+            && ((OPAL_SUCCESS != sweep_copy(packed, device_packed, packed_size))
+                || (OPAL_SUCCESS != sweep_copy(unpacked, device_unpacked, source_size)))) {
+            fprintf(stderr, "--device-memory: device to host copy failed\n");
+            rc = MPI_ERR_INTERN;
+            goto out;
+        }
         if (config->unpack) {
             pack_reference(packed, unpacked, config, datatype_extent);
         }
@@ -1231,8 +1321,9 @@ static int run_benchmark(MPI_Datatype datatype, const benchmark_config_t *config
 
         for (int warmup = 0; warmup < config->warmups; ++warmup) {
             for (int cycle = 0; cycle < actual_cycles; ++cycle) {
-                rc = run_operation_once(datatype, config, convertor_live ? &convertor : NULL, source,
-                                        reference, packed, unpacked, packed_size);
+                rc = run_operation_once(datatype, config, convertor_live ? &convertor : NULL,
+                                        work_source, work_reference, work_packed, work_unpacked,
+                                        packed_size);
                 if (MPI_SUCCESS != rc) {
                     fprintf(stderr, "%s backend operation failed during warmup\n",
                             benchmark_backend_name(config->backend));
@@ -1244,8 +1335,9 @@ static int run_benchmark(MPI_Datatype datatype, const benchmark_config_t *config
             const double start = MPI_Wtime();
 
             for (int cycle = 0; cycle < actual_cycles; ++cycle) {
-                rc = run_operation_once(datatype, config, convertor_live ? &convertor : NULL, source,
-                                        reference, packed, unpacked, packed_size);
+                rc = run_operation_once(datatype, config, convertor_live ? &convertor : NULL,
+                                        work_source, work_reference, work_packed, work_unpacked,
+                                        packed_size);
                 if (MPI_SUCCESS != rc) {
                     fprintf(stderr, "%s backend operation failed during timing\n",
                             benchmark_backend_name(config->backend));
@@ -1265,12 +1357,49 @@ out:
     if (convertor_live) {
         OBJ_DESTRUCT(&convertor);
     }
+    if (NULL != device_source) {
+        opal_accelerator.mem_release(MCA_ACCELERATOR_NO_DEVICE_ID, device_source);
+    }
+    if (NULL != device_packed) {
+        opal_accelerator.mem_release(MCA_ACCELERATOR_NO_DEVICE_ID, device_packed);
+    }
+    if (NULL != device_reference) {
+        opal_accelerator.mem_release(MCA_ACCELERATOR_NO_DEVICE_ID, device_reference);
+    }
+    if (NULL != device_unpacked) {
+        opal_accelerator.mem_release(MCA_ACCELERATOR_NO_DEVICE_ID, device_unpacked);
+    }
     free(samples);
     free(unpacked);
     free(reference);
     free(packed);
     free(source);
     return rc;
+}
+
+/*
+ * The accelerator components expect the application to have initialized its device runtime before
+ * the first device pointer shows up, as any CUDA application does. This benchmark has no GPU
+ * dependency at build time, so for --device-memory initialize the CUDA driver (when present)
+ * through dlopen; other accelerators bring themselves up on demand and need nothing here. Without
+ * dlopen support (--disable-dlopen) there is nothing to do.
+ */
+static void sweep_init_device_runtime(void)
+{
+#if OPAL_HAVE_DL_SUPPORT
+    void *handle = dlopen("libcuda.so.1", RTLD_NOW | RTLD_GLOBAL);
+    int (*cu_init)(unsigned int) = NULL;
+    void *symbol;
+
+    if (NULL == handle) {
+        return;
+    }
+    symbol = dlsym(handle, "cuInit");
+    memcpy(&cu_init, &symbol, sizeof(cu_init)); /* data -> function pointer, portably */
+    if (NULL != cu_init) {
+        (void) cu_init(0);
+    }
+#endif /* OPAL_HAVE_DL_SUPPORT */
 }
 
 int main(int argc, char **argv)
@@ -1295,6 +1424,7 @@ int main(int argc, char **argv)
         .commit_description = 0,
         .dump = 0,
         .unpack = 0,
+        .device_memory = 0,
     };
     MPI_Datatype datatype = MPI_DATATYPE_NULL;
     int parse_result, rc;
@@ -1307,6 +1437,9 @@ int main(int argc, char **argv)
         return (0 > parse_result) ? EXIT_FAILURE : EXIT_SUCCESS;
     }
 
+    if (config.device_memory) {
+        sweep_init_device_runtime();
+    }
     rc = MPI_Init(&argc, &argv);
     if (MPI_SUCCESS != rc) {
         fprintf(stderr, "MPI_Init failed: %d\n", rc);
