@@ -75,6 +75,8 @@ OPAL_DECLSPEC extern int opal_accelerator_cuda_delayed_init(void);
 extern bool opal_accelerator_cuda_gdrcopy;
 extern size_t opal_accelerator_cuda_gdrcopy_htod_limit;
 extern size_t opal_accelerator_cuda_gdrcopy_dtoh_limit;
+extern int opal_accelerator_cuda_gdrcopy_htod_2d_max_rows;
+extern int opal_accelerator_cuda_gdrcopy_dtoh_2d_max_rows;
 extern size_t opal_accelerator_cuda_gdrcopy_max_pin;
 extern size_t opal_accelerator_cuda_gdrcopy_max_pinned;
 /* the cache is a fixed array; accelerator_cuda_gdrcopy_cache_size is clamped to it */

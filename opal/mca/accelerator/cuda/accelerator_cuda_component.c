@@ -57,6 +57,8 @@ float *opal_accelerator_cuda_mem_bw = NULL;
 bool opal_accelerator_cuda_gdrcopy = true;
 size_t opal_accelerator_cuda_gdrcopy_htod_limit = 32768;
 size_t opal_accelerator_cuda_gdrcopy_dtoh_limit = 4096;
+int opal_accelerator_cuda_gdrcopy_htod_2d_max_rows = 32;
+int opal_accelerator_cuda_gdrcopy_dtoh_2d_max_rows = 4;
 size_t opal_accelerator_cuda_gdrcopy_max_pin = (size_t) 64 << 20;
 size_t opal_accelerator_cuda_gdrcopy_max_pinned = (size_t) 1 << 30;
 int opal_accelerator_cuda_gdrcopy_cache_size = 32;
@@ -209,6 +211,31 @@ static int accelerator_cuda_component_register(void)
                                            MCA_BASE_VAR_TYPE_SIZE_T, NULL, 0, 0, OPAL_INFO_LVL_5,
                                            MCA_BASE_VAR_SCOPE_READONLY,
                                            &opal_accelerator_cuda_gdrcopy_dtoh_limit);
+    (void) mca_base_component_var_register(&mca_accelerator_cuda_component.super.base_version,
+                                           "gdrcopy_htod_2d_max_rows",
+                                           "Largest number of rows of a strided copy to device "
+                                           "memory done with GDRCopy. "
+                                           "Every row is a separate CPU access, while the copy "
+                                           "engine moves any number of rows in one operation, so "
+                                           "many rows are faster on the stream",
+                                           MCA_BASE_VAR_TYPE_INT, NULL, 0, 0, OPAL_INFO_LVL_5,
+                                           MCA_BASE_VAR_SCOPE_READONLY,
+                                           &opal_accelerator_cuda_gdrcopy_htod_2d_max_rows);
+    (void) mca_base_component_var_register(&mca_accelerator_cuda_component.super.base_version,
+                                           "gdrcopy_dtoh_2d_max_rows",
+                                           "Largest number of rows of a strided copy from device "
+                                           "memory done with GDRCopy. "
+                                           "CPU reads of device memory are slow, so this is "
+                                           "smaller than the limit for copies to device memory",
+                                           MCA_BASE_VAR_TYPE_INT, NULL, 0, 0, OPAL_INFO_LVL_5,
+                                           MCA_BASE_VAR_SCOPE_READONLY,
+                                           &opal_accelerator_cuda_gdrcopy_dtoh_2d_max_rows);
+    if (opal_accelerator_cuda_gdrcopy_htod_2d_max_rows < 0) {
+        opal_accelerator_cuda_gdrcopy_htod_2d_max_rows = 0;
+    }
+    if (opal_accelerator_cuda_gdrcopy_dtoh_2d_max_rows < 0) {
+        opal_accelerator_cuda_gdrcopy_dtoh_2d_max_rows = 0;
+    }
     (void) mca_base_component_var_register(&mca_accelerator_cuda_component.super.base_version,
                                            "gdrcopy_max_pin",
                                            "Largest device allocation GDRCopy pins and maps. A pinned "

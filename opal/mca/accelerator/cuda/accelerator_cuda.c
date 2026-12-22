@@ -1030,11 +1030,15 @@ static accelerator_cuda_gdr_entry_t *accelerator_cuda_gdr_new_entry(size_t neede
     return entry;
 }
 
-/* Copy between host and device memory with GDRCopy. Returns
- * OPAL_ERR_NOT_AVAILABLE when the copy must take the stream path. */
-static int accelerator_cuda_gdr_copy(void *dest, const void *src, size_t size,
+/* Copy "height" rows of "width" bytes between host and device memory with GDRCopy (a
+ * plain copy is one row; the pitches are then not used). The device allocation is looked
+ * up and mapped once for all the rows. Returns OPAL_ERR_NOT_AVAILABLE when the copy
+ * must take the stream path. */
+static int accelerator_cuda_gdr_copy(void *dest, size_t dpitch, const void *src, size_t spitch,
+                                     size_t width, size_t height,
                                      opal_accelerator_transfer_type_t type)
 {
+    const size_t size = width * height;
     CUpointer_attribute attrs[] = {CU_POINTER_ATTRIBUTE_MEMORY_TYPE,
                                    CU_POINTER_ATTRIBUTE_IS_MANAGED,
                                    CU_POINTER_ATTRIBUTE_BUFFER_ID,
@@ -1048,6 +1052,7 @@ static int accelerator_cuda_gdr_copy(void *dest, const void *src, size_t size,
     void *values[] = {&mem_type, &is_managed, &buffer_id, &range_start, &range_size};
     accelerator_cuda_gdr_entry_t *entry = NULL;
     uintptr_t dev_ptr;
+    size_t dev_span, dev_pitch;
     bool to_device;
     accelerator_cuda_gdr_mh_t mh;
     char *map;
@@ -1056,6 +1061,11 @@ static int accelerator_cuda_gdr_copy(void *dest, const void *src, size_t size,
     if (0 == accelerator_cuda_gdr_state
         || (size > opal_accelerator_cuda_gdrcopy_htod_limit
             && size > opal_accelerator_cuda_gdrcopy_dtoh_limit)) {
+        return OPAL_ERR_NOT_AVAILABLE;
+    }
+    /* many rows: the stream, without looking at the pointers first */
+    if (height > 1 && height > (size_t) opal_accelerator_cuda_gdrcopy_htod_2d_max_rows
+        && height > (size_t) opal_accelerator_cuda_gdrcopy_dtoh_2d_max_rows) {
         return OPAL_ERR_NOT_AVAILABLE;
     }
 
@@ -1076,6 +1086,12 @@ static int accelerator_cuda_gdr_copy(void *dest, const void *src, size_t size,
         }
         to_device = false;
         dev_ptr = (uintptr_t) src;
+    }
+    /* a strided copy of many rows is faster as one operation of the copy engine */
+    if (height > 1
+        && height > (size_t) (to_device ? opal_accelerator_cuda_gdrcopy_htod_2d_max_rows
+                                        : opal_accelerator_cuda_gdrcopy_dtoh_2d_max_rows)) {
+        return OPAL_ERR_NOT_AVAILABLE;
     }
     /* An allocation too large to pin (the slabs of a pooling allocator, for one) never
      * gets a cache entry, so it neither takes the lock nor evicts a useful entry. */
@@ -1144,8 +1160,11 @@ static int accelerator_cuda_gdr_copy(void *dest, const void *src, size_t size,
             }
         }
     }
+    /* the bytes of the device side, from its first byte to its last */
+    dev_pitch = to_device ? dpitch : spitch;
+    dev_span = (height - 1) * dev_pitch + width;
     if (NULL == entry || NULL == entry->map || dev_ptr < entry->va
-        || dev_ptr + size > entry->va + entry->mapped_size) {
+        || dev_ptr + dev_span > entry->va + entry->mapped_size) {
         OPAL_THREAD_UNLOCK(&accelerator_cuda_gdr_lock);
         return OPAL_ERR_NOT_AVAILABLE;
     }
@@ -1167,19 +1186,31 @@ static int accelerator_cuda_gdr_copy(void *dest, const void *src, size_t size,
         }
     }
     if (0 == copied) {
-        if (to_device) {
-            copied = accelerator_cuda_gdr_fn.copy_to_mapping(mh, map, src, size);
+        /* rows that follow each other in both buffers are one copy */
+        const bool one_copy = (1 == height) || (dpitch == width && spitch == width);
+        const size_t rows = one_copy ? 1 : height;
+        const size_t row_bytes = one_copy ? size : width;
+
+        for (size_t row = 0; 0 == copied && row < rows; ++row) {
+            if (to_device) {
+                copied = accelerator_cuda_gdr_fn.copy_to_mapping(mh, map + row * dpitch,
+                                                                 (const char *) src + row * spitch,
+                                                                 row_bytes);
+            } else {
+                copied = accelerator_cuda_gdr_fn.copy_from_mapping(mh, (char *) dest + row * dpitch,
+                                                                   map + row * spitch, row_bytes);
+            }
+        }
+        if (0 == copied && to_device) {
 #if CUDA_VERSION >= 11030
             /* gdr_copy_to_mapping orders the CPU stores, but a CPU store through the BAR is a
              * GPUDirect RDMA write: the owning GPU sees it from work launched afterwards, other
              * GPUs and kernels already running need this flush. */
-            if (0 == copied && opal_accelerator_cuda_gdrcopy_flush_writes) {
+            if (opal_accelerator_cuda_gdrcopy_flush_writes) {
                 (void) cuFlushGPUDirectRDMAWrites(CU_FLUSH_GPU_DIRECT_RDMA_WRITES_TARGET_CURRENT_CTX,
                                                   CU_FLUSH_GPU_DIRECT_RDMA_WRITES_TO_ALL_DEVICES);
             }
 #endif
-        } else {
-            copied = accelerator_cuda_gdr_fn.copy_from_mapping(mh, dest, map, size);
         }
     }
     opal_atomic_add_fetch_32(&entry->users, -1);
@@ -1226,6 +1257,14 @@ static int accelerator_cuda_memcpy_2d_async(int dest_dev_id, int src_dev_id, voi
         return OPAL_SUCCESS;
     }
 
+    /* Small copies between host and device memory: GDRCopy, which is synchronous. */
+    if (opal_accelerator_cuda_gdrcopy && MCA_ACCELERATOR_TRANSFER_DTOD != type
+        && MCA_ACCELERATOR_TRANSFER_HTOH != type
+        && OPAL_SUCCESS == accelerator_cuda_gdr_copy(dest, dpitch, src, spitch, width, height,
+                                                     type)) {
+        return OPAL_SUCCESS;
+    }
+
     /* Both endpoints are described as unified addresses: with UVA the driver
      * resolves host/device/managed memory from the pointer itself, exactly as
      * cuMemcpyAsync does for the 1D case. */
@@ -1267,7 +1306,7 @@ static int accelerator_cuda_memcpy(int dest_dev_id, int src_dev_id, void *dest, 
 
     if (opal_accelerator_cuda_gdrcopy && MCA_ACCELERATOR_TRANSFER_DTOD != type
         && MCA_ACCELERATOR_TRANSFER_HTOH != type
-        && OPAL_SUCCESS == accelerator_cuda_gdr_copy(dest, src, size, type)) {
+        && OPAL_SUCCESS == accelerator_cuda_gdr_copy(dest, 0, src, 0, size, 1, type)) {
         return OPAL_SUCCESS;
     }
 

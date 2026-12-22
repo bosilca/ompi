@@ -16,6 +16,9 @@ Open MPI version v6.1.0
   ``accelerator_cuda_gdrcopy_htod_limit`` and
   ``accelerator_cuda_gdrcopy_dtoh_limit`` (32 KiB and 4 KiB) set the
   largest copy in each direction;
+  ``accelerator_cuda_gdrcopy_htod_2d_max_rows`` and
+  ``accelerator_cuda_gdrcopy_dtoh_2d_max_rows`` (32 and 4) set the most
+  rows of a strided copy that GDRCopy takes instead of one 2D copy on the stream;
   ``accelerator_cuda_gdrcopy_sync_default_stream`` (on by default) keeps
   the ordering of the stream path with work on the legacy default
   stream; ``accelerator_cuda_gdrcopy_max_pin`` (64 MiB) sets the
