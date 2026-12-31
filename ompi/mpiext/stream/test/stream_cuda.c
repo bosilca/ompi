@@ -134,7 +134,9 @@ int main(int argc, char **argv)
     assert(MPI_ERR_UNSUPPORTED_OPERATION == MPIX_Stream_enqueue(stream, forbidden_callback, NULL));
 
     /* Repeated drains exercise flag/event reuse while exported tokens survive
-     * the drain. Both Ifence and an asynchronous multi-input join are consumed. */
+     * the drain. Both Ifence and an asynchronous multi-input join are consumed.
+     * Odd iterations submit the send contiguous with the receive: sharing its
+     * marker, it must still start after the preceding memset. */
     for (int iteration = 0; iteration < 64; ++iteration) {
         MPIX_Stream_request received, sent, fence, joined;
         CUDA_CHECK(cuMemsetD32Async(send, (unsigned int) (100 * rank + iteration), 1, native));
@@ -145,6 +147,9 @@ int main(int argc, char **argv)
         MPI_CHECK(MPIX_Irecv_stream(recv_buffer, 1, MPI_INT, 1 - rank, 10,
                                     MPI_COMM_WORLD, status, &args));
         args.completion = &sent;
+        if (iteration & 1) {
+            args.flags |= MPIX_STREAM_OPS_CONTIGUOUS;
+        }
         MPI_CHECK(MPIX_Isend_stream(send_buffer, 1, MPI_INT, 1 - rank, 10, MPI_COMM_WORLD, &args));
         MPI_CHECK(MPIX_Ifence_stream(stream, &fence));
         MPIX_Stream_request inputs[] = {received, sent, received};

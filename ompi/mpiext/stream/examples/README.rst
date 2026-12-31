@@ -284,6 +284,11 @@ order after them, or alone with those defaults. ``--compare`` is the default.
 with a serial calculation on the whole grid. This additional collective is
 outside the timed interval.
 
+Each step submits its four receives back to back, then its four sends, so all
+but the first of each group carry ``MPIX_STREAM_OPS_CONTIGUOUS`` and share its
+readiness marker. ``--no-contiguous`` gives every operation its own marker,
+for comparison.
+
 Direct compilation against the prototype's standalone library is also
 possible, using the worktree root as an include directory. See
 ``../test/README.rst`` for the existing-build validation constraints.

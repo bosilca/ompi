@@ -28,6 +28,10 @@ enum { NORTH, SOUTH, WEST, EAST, DIRECTIONS };
 enum { PACK, INTERIOR, BOUNDARY };
 enum { REQUESTS, IFENCE, TRADITIONAL, ALL_CASES };
 static const int opposite[DIRECTIONS] = {SOUTH, NORTH, EAST, WEST};
+/* Each step submits its receives, then its sends, back to back with nothing
+ * else on the stream in between: all but the first of each share its stream
+ * position. --no-contiguous gives every operation its own marker. */
+static uint64_t contiguous = MPIX_STREAM_OPS_CONTIGUOUS;
 
 struct phase {
     MPIX_Stream stream;
@@ -246,33 +250,66 @@ static void submit_timestamp(struct phase *p, double finished[], int step)
     }
 }
 
-/* Both phase descriptors remain immutable until execution finishes: changing
+/* Requests schedule: the host enqueues every step up front and never waits;
+ * the stream executes them in order. Each step enqueues
+ *
+ *   Irecv x4 -> pack -> Isend x4 -> interior -> Waitall -> boundary -> timestamp
+ *
+ * MPIX_STREAM_OPS_STREAM places each communication at its position in the
+ * stream: an Isend starts only after pack has run, an Irecv only after the
+ * previous step's boundary update has run. MPIX_STREAM_OPS_COMPLETION returns
+ * a request for each one. MPIX_Waitall on the stream holds back the stream,
+ * not the host: boundary runs only after those requests complete.
+ *
+ * Steps alternate between two phases (grids and halo buffers), so step n
+ * reuses the buffers of step n - 2:
+ * - The receive buffers were last read by boundary(n - 2), which precedes
+ *   this step's receives in the stream.
+ * - The send buffers are overwritten by pack(n), but sends(n - 2) may still
+ *   be reading them. That is why step n - 1 waits for sends(n - 2): its
+ *   Waitall precedes pack(n) in the stream.
+ * This step's sends are therefore not waited on until the next step, which
+ * lets them overlap the boundary update.
+ *
+ * Both phase descriptors remain immutable until execution finishes: changing
  * a queued callback's context on the host would change an earlier iteration. */
 static void enqueue_steps(struct phase phase[2], int steps, const int peer[DIRECTIONS],
                           MPI_Comm comm, double finished[])
 {
     MPIX_Stream stream = phase[0].stream;
+    /* Sends of the previous step, waited on by this step's Waitall. */
     MPIX_Stream_request previous_sends[DIRECTIONS] = {MPIX_STREAM_REQUEST_NULL};
     for (int step = 0; step < steps; ++step) {
         struct phase *p = &phase[step & 1];
+        /* Everything boundary depends on: ready[0..3] are this step's
+         * receives, ready[4..7] the previous step's sends (null on step 0,
+         * which Waitall ignores). */
         MPIX_Stream_request ready[2 * DIRECTIONS], sends[DIRECTIONS];
         MPI_Stream_ops_args_t args = {
             .flags = MPIX_STREAM_OPS_STREAM | MPIX_STREAM_OPS_COMPLETION,
             .stream = stream,
         };
+        /* Post the halo receives. Nothing else is enqueued between them, so
+         * all but the first are marked contiguous and share its readiness. */
         for (int d = 0; d < DIRECTIONS; ++d) {
             int count = d < WEST ? p->nx : p->ny;
+            args.flags = MPIX_STREAM_OPS_STREAM | MPIX_STREAM_OPS_COMPLETION | (0 < d ? contiguous : 0);
             args.completion = &ready[d];
             CHECK(MPIX_Irecv_stream(p->recv[d], count, MPI_DOUBLE, peer[d], opposite[d],
                                     comm, MPIX_STREAM_STATUS_IGNORE, &args));
         }
+        /* Copy the edge cells into the send buffers. */
         submit_compute(p, PACK);
+        /* Send the packed faces; they start once pack has run. The sends are
+         * contiguous like the receives. */
         for (int d = 0; d < DIRECTIONS; ++d) {
             int count = d < WEST ? p->nx : p->ny;
+            args.flags = MPIX_STREAM_OPS_STREAM | MPIX_STREAM_OPS_COMPLETION | (0 < d ? contiguous : 0);
             args.completion = &sends[d];
             CHECK(MPIX_Isend_stream(p->send[d], count, MPI_DOUBLE, peer[d], d, comm, &args));
             ready[DIRECTIONS + d] = previous_sends[d];
         }
+        /* The interior needs no halo, so it overlaps the communication. */
         submit_compute(p, INTERIOR);
 
         /* The only stream completion gate per iteration: receive halos for this
@@ -281,6 +318,9 @@ static void enqueue_steps(struct phase phase[2], int steps, const int peer[DIREC
         CHECK(MPIX_Waitall(2 * DIRECTIONS, ready, stream, NULL));
         submit_compute(p, BOUNDARY);
         submit_timestamp(p, finished, step);
+        /* The stream keeps its own references; freeing the handles only means
+         * the host no longer needs them. This step's sends become the
+         * previous sends that the next step waits on. */
         for (int d = 0; d < DIRECTIONS; ++d) {
             CHECK(MPIX_Stream_request_free(&ready[d]));
             CHECK(MPIX_Stream_request_free(&previous_sends[d]));
@@ -301,8 +341,7 @@ static void enqueue_steps_ifence(struct phase phase[2], int steps,
                                  const int peer[DIRECTIONS], MPI_Comm comm, double finished[])
 {
     MPIX_Stream stream = phase[0].stream;
-    const MPI_Stream_ops_args_t args = {
-        .flags = MPIX_STREAM_OPS_STREAM,
+    MPI_Stream_ops_args_t args = {
         .stream = stream,
     };
     for (int step = 0; step < steps; ++step) {
@@ -310,12 +349,14 @@ static void enqueue_steps_ifence(struct phase phase[2], int steps,
         MPIX_Stream_request halos_done;
         for (int d = 0; d < DIRECTIONS; ++d) {
             int count = d < WEST ? p->nx : p->ny;
+            args.flags = MPIX_STREAM_OPS_STREAM | (0 < d ? contiguous : 0);
             CHECK(MPIX_Irecv_stream(p->recv[d], count, MPI_DOUBLE, peer[d], opposite[d],
                                     comm, MPIX_STREAM_STATUS_IGNORE, &args));
         }
         submit_compute(p, PACK);
         for (int d = 0; d < DIRECTIONS; ++d) {
             int count = d < WEST ? p->nx : p->ny;
+            args.flags = MPIX_STREAM_OPS_STREAM | (0 < d ? contiguous : 0);
             CHECK(MPIX_Isend_stream(p->send[d], count, MPI_DOUBLE, peer[d], d, comm, &args));
         }
         CHECK(MPIX_Ifence_stream(stream, &halos_done));
@@ -514,6 +555,8 @@ int main(int argc, char **argv)
             selected = ALL_CASES;
         } else if (0 == strcmp(argv[arg], "--cuda")) {
             use_cuda = 1;
+        } else if (0 == strcmp(argv[arg], "--no-contiguous")) {
+            contiguous = 0;
         } else if (0 == strcmp(argv[arg], "--device") && arg + 1 < argc) {
             device = parse_size(argv[++arg], 0);
         } else if (0 == strcmp(argv[arg], "--warmup") && arg + 1 < argc) {
@@ -526,7 +569,7 @@ int main(int argc, char **argv)
         if (0 == rank) {
             fprintf(stderr, "Usage: %s [local_nx local_ny steps] [--warmup N] [--check]\n"
                             "       [--compare | --requests | --ifence | --traditional]\n"
-                            "       [--cuda [--device N]]\n"
+                            "       [--cuda [--device N]] [--no-contiguous]\n"
                             "Requires MPI_THREAD_MULTIPLE.\n", argv[0]);
         }
         MPI_Abort(MPI_COMM_WORLD, MPI_ERR_ARG);
