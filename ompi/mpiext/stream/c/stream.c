@@ -25,6 +25,39 @@
 
 enum stream_kind { STREAM_SEND, STREAM_RECV, STREAM_CALLBACK, STREAM_JOIN };
 
+/* Build with -DOMPI_MPIX_STREAM_NVTX=1 to annotate the worker threads for
+ * Nsight Systems: marks when an operation is found ready, started, passed or
+ * completed, and ranges around CUDA readiness queries and OPAL progress.
+ * Requires the NVTX v3 headers (shipped with the CUDA toolkit). */
+#ifndef OMPI_MPIX_STREAM_NVTX
+#define OMPI_MPIX_STREAM_NVTX 0
+#endif
+#if OMPI_MPIX_STREAM_NVTX
+#include <stdio.h>
+#include <nvtx3/nvToolsExt.h>
+static void stream_nvtx_mark(const char *what, enum stream_kind kind, size_t sequence,
+                             uint32_t color)
+{
+    static const char *names[] = {"send", "recv", "callback", "join"};
+    char message[64];
+    snprintf(message, sizeof(message), "%s %s #%zu", what, names[kind], sequence);
+    nvtxEventAttributes_t attributes = {
+        .version = NVTX_VERSION, .size = NVTX_EVENT_ATTRIB_STRUCT_SIZE,
+        .colorType = NVTX_COLOR_ARGB, .color = color,
+        .messageType = NVTX_MESSAGE_TYPE_ASCII, .message.ascii = message,
+    };
+    nvtxMarkEx(&attributes);
+}
+#define STREAM_NVTX_MARK(what, request, color) \
+    stream_nvtx_mark(what, (request)->kind, (request)->sequence, color)
+#define STREAM_NVTX_PUSH(name) nvtxRangePushA(name)
+#define STREAM_NVTX_POP() nvtxRangePop()
+#else
+#define STREAM_NVTX_MARK(what, request, color) do { } while (0)
+#define STREAM_NVTX_PUSH(name) do { } while (0)
+#define STREAM_NVTX_POP() do { } while (0)
+#endif
+
 /* The producer installs immutable edges before publishing a dependent. Closing
  * a prerequisite's list atomically handles completion racing subscription. */
 struct stream_dependency {
@@ -259,6 +292,8 @@ static void stream_complete(MPIX_Stream_request ready)
         if (NULL != request->cuda) {
             ompi_stream_cuda_publish(request->cuda, true);
         }
+        STREAM_NVTX_MARK(NULL != request->cuda && request->blocking ? "done+gate" : "done",
+                         request, NULL != request->cuda && request->blocking ? 0xffd62728 : 0xff2ca02c);
         struct stream_dependency *edge = atomic_exchange_explicit(&request->dependents,
                                                                  &stream_closed, memory_order_acq_rel);
         assert(&stream_closed != edge);
@@ -404,7 +439,12 @@ static void stream_prefix(MPIX_Stream stream)
 static bool stream_cuda_ready(MPIX_Stream stream, MPIX_Stream_request request)
 {
     bool ready = true;
+    STREAM_NVTX_PUSH("query");
     int error = ompi_stream_cuda_ready(stream->cuda, request->cuda, &ready);
+    STREAM_NVTX_POP();
+    if (ready) {
+        STREAM_NVTX_MARK("ready", request, 0xff8c564b);
+    }
     if (MPI_SUCCESS != error && MPI_SUCCESS == atomic_load_explicit(&stream->error, memory_order_acquire)) {
         stream_execution_error(stream, request->comm, error);
     }
@@ -434,6 +474,7 @@ static bool stream_execute_one(MPIX_Stream stream)
     }
     size_t sequence = request->sequence;
     bool reclaim = STREAM_JOIN == request->kind && request->blocking;
+    STREAM_NVTX_MARK("pass", request, 0xffff7f0e);
     if (STREAM_CALLBACK == request->kind) {
         int error = request->callback(request->context);
         if (MPI_SUCCESS != error) {
@@ -521,6 +562,7 @@ static void stream_progress_one(MPIX_Stream stream)
             stream->ordered_tail = request;
             int error = atomic_load_explicit(&stream->error, memory_order_acquire);
             if (MPI_SUCCESS == error) {
+                STREAM_NVTX_MARK("start", request, 0xff1f77b4);
                 error = stream_start(request);
                 if (MPI_SUCCESS != error) {
                     stream_execution_error(stream, request->comm, error);
@@ -597,7 +639,9 @@ static void *stream_progress(void *context)
                 if (entered) {
                     /* CUDA-aware transports may need a current context during
                      * OPAL callbacks as well as during native initiation. */
+                    STREAM_NVTX_PUSH("opal_progress");
                     (void) opal_progress();
+                    STREAM_NVTX_POP();
                     progressed = true;
                     ompi_stream_cuda_leave(stream->cuda);
                 }
@@ -610,7 +654,9 @@ static void *stream_progress(void *context)
         }
         pthread_mutex_unlock(&stream_progress_state.mutex);
         if (!progressed) {
+            STREAM_NVTX_PUSH("opal_progress idle");
             (void) opal_progress();
+            STREAM_NVTX_POP();
         }
         pthread_mutex_lock(&stream_progress_state.mutex);
     }

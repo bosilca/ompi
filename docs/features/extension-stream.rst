@@ -104,6 +104,12 @@ creation, also fixed for the process:
 
 An invalid value makes CUDA stream creation fail.
 
+For profiling with Nsight Systems, build the extension with
+``-DOMPI_MPIX_STREAM_NVTX=1`` in ``CPPFLAGS``. The worker threads then emit
+NVTX marks when an operation is found ready, started, passed or completed,
+and NVTX ranges around CUDA readiness queries and OPAL progress. This needs
+the NVTX v3 headers shipped with the CUDA toolkit, and is off by default.
+
 Ordinary worker execution, completion delivery and cross-queue gates do not
 acquire a shared stream mutex. A separate control lock protects submission,
 descriptor reclamation and explicit capacity queries, including queries from
