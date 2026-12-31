@@ -67,7 +67,7 @@ OMPI_DECLSPEC int MPIX_Stream_create(size_t capacity, uint64_t flags, MPIX_Strea
  * Launch kernels directly on the native stream; enqueue callbacks is CPU-only. */
 OMPI_DECLSPEC int MPIX_Stream_create_cuda(struct CUstream_st *native, size_t capacity,
                                          MPIX_Stream *stream);
-/* Read-only, mapped device pointer valid until wrapper destruction. */
+/* Read-only device pointer valid until wrapper destruction. */
 OMPI_DECLSPEC int MPIX_Stream_get_cuda_error(MPIX_Stream stream, const int **device_error);
 OMPI_DECLSPEC int MPIX_Stream_get_capacity(MPIX_Stream stream, size_t *capacity,
                                           size_t *available);

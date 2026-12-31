@@ -198,27 +198,42 @@ transport: its progress must not synchronize the gated application stream or
 create CUDA scheduling dependencies behind that gate. Transport-specific GPU
 validation is still required, particularly for staging and IPC paths.
 
+Exchange at least one regular message (for example ``MPI_Sendrecv``) with
+each peer, using the same kind of memory, before communicating with it through
+a CUDA stream. UCX initializes its CUDA support lazily, on the first
+communication with a peer, and that initialization allocates and frees device
+memory, which waits for the whole device. If that first communication comes
+from an MPIX call, the initialization runs on the shared progress worker while
+a gate holds the native stream, and both ranks hang.
+
 Launch kernels and CUDA copies directly on ``native``. The CPU callback API
 ``MPIX_Stream_enqueue`` is rejected for this backend. Before each accepted MPIX
-call returns to the host, it records a readiness event, a mapped-memory wait,
-and a trailing passage event on ``native``. Thus a following ordinary CUDA
-launch cannot overtake the MPIX operation. The shared worker queries readiness
-without waiting, applies existing request dependencies, and initiates MPI.
-It services joins too, and establishes the CUDA context during native MPI and
-OPAL progress. OPAL still controls progress-worker yielding.
+call returns to the host, it records a readiness event on ``native``. The shared
+worker queries readiness without waiting, so it starts an operation only after
+all earlier work on ``native`` has finished, applies existing request
+dependencies, and initiates MPI. It services joins too, and establishes the
+CUDA context during native MPI and OPAL progress. OPAL still controls
+progress-worker yielding.
 
-.. list-table:: What opens the CUDA gate
+Only blocking operations also enqueue a gate: a mapped-memory wait and a
+trailing passage event, which hold later work on ``native`` until the operation
+completes. Nonblocking operations add no wait to ``native``, so later kernels
+run while their communication proceeds. As with ordinary MPI, that later work
+must not read a receive buffer or modify a send buffer until a wait on the
+operation; a stream-side wait is the operation that holds ``native``.
+
+.. list-table:: What holds later work on ``native``
    :header-rows: 1
    :widths: 40 60
 
    * - Operation
-     - Required state
+     - Later work runs once
    * - ``MPIX_Isend_stream``, ``MPIX_Irecv_stream``
-     - Native MPI initiation, after any explicit start dependency.
+     - Immediately: no gate. MPI starts after earlier work on ``native``.
+   * - ``MPIX_Ifence_stream`` or ``MPIX_Waitall`` with completion output
+     - Immediately: no gate. The token completes later.
    * - ``MPIX_Send_stream``, ``MPIX_Recv_stream``
      - That operation is terminal; earlier unrelated MPI work is not joined.
-   * - ``MPIX_Ifence_stream`` or ``MPIX_Waitall`` with completion output
-     - Join activation at its stream position. The token completes later.
    * - ``MPIX_Wait``, ``MPIX_Waitall`` without completion output
      - All selected input requests are terminal.
    * - ``MPIX_Fence_stream``
@@ -231,8 +246,12 @@ is either ignored or stored in **mapped pinned host memory**, passed using its
 host address; kernels can read its CUDA device alias after completion ordering.
 Device-only status storage is not yet supported.
 
-``MPIX_Stream_get_cuda_error`` returns a borrowed, read-only device alias of a
-mapped ``int``. It starts at ``MPI_SUCCESS``. A kernel may inspect it with a
+``MPIX_Stream_get_cuda_error`` returns a borrowed, read-only pointer to an
+``int`` in device memory. It starts at ``MPI_SUCCESS`` and changes only when an
+error is published, through one host-to-device copy on a private CUDA stream
+that completes before any gate opens; error-free execution costs no transfer.
+Kernels can therefore read it on every launch, or every block, at the cost of a
+device memory load. A kernel may inspect it with a
 volatile load for best-effort live fault observation. It is not a failure-mask
 agreement or a synchronization primitive. Communication errors publish sticky
 error state before opening terminal gates; later communications become local
@@ -284,8 +303,8 @@ For example, the request-free halo schedule retains only a fence token:
 This is a schedule sketch: provision capacity for the batch, handle MPI errors
 by return codes or an error handler, handle CUDA errors, and retain all buffers
 through their operation lifetimes. A full stencil repeats the sends/receives for
-its neighbours before the Ifence. The interior kernel overlaps MPI completion;
-initiation ordering remains explicit in the native stream.
+its neighbours before the Ifence. The interior kernel overlaps the halo
+exchange; only the stream-side wait holds the boundary update.
 
 The driver-API regression in ``ompi/mpiext/stream/test/stream_cuda.c`` includes a
 small embedded PTX kernel, so compiling it does not require ``nvcc``. It exercises

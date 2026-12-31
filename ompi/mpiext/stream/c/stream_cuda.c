@@ -33,13 +33,37 @@ struct ompi_stream_cuda {
     CUcontext context;
     struct ompi_stream_cuda_op *slots, *free;
     size_t capacity;
+    /* words[0] is the host copy of the sticky error, the others are gates. */
     _Atomic uint32_t *words;
     CUdeviceptr device_words;
+    /* Kernels poll this device word. It is written only when an error is
+     * published, through error_stream, so error-free execution costs no DMA. */
+    CUdeviceptr device_error;
+    CUstream error_stream;
     atomic_bool failed;
     bool flush;
 };
 _Static_assert(sizeof(_Atomic uint32_t) == sizeof(uint32_t), "CUDA gates require 32-bit storage");
 _Static_assert(sizeof(int) == sizeof(uint32_t), "CUDA error state requires 32-bit int");
+
+/* Copy the host error word to the device word, and wait for the copy so the
+ * error is visible before the caller opens any gate. The private stream does
+ * not depend on the gated native stream, so this wait cannot block on a gate.
+ * Callers may run on the progress worker with no context, or a different one. */
+static void stream_cuda_publish_error(struct ompi_stream_cuda *backend)
+{
+    CUcontext previous;
+    if (CUDA_SUCCESS != cuCtxPushCurrent(backend->context)) {
+        atomic_store_explicit(&backend->failed, true, memory_order_release);
+        return;
+    }
+    if (CUDA_SUCCESS != cuMemcpyHtoDAsync(backend->device_error, (const void *) &backend->words[0],
+                                          sizeof(uint32_t), backend->error_stream)
+        || CUDA_SUCCESS != cuStreamSynchronize(backend->error_stream)) {
+        atomic_store_explicit(&backend->failed, true, memory_order_release);
+    }
+    (void) cuCtxPopCurrent(&previous);
+}
 
 /* Borrow a nondefault, nonblocking stream in the caller's current context.
  * Allocate bounded, reusable events/gates before any MPI work can be accepted. */
@@ -110,6 +134,11 @@ int ompi_stream_cuda_create(CUstream native, size_t capacity, struct ompi_stream
     if (!atomic_is_lock_free(&backend->words[0])) {
         goto fail;
     }
+    if (CUDA_SUCCESS != cuMemAlloc(&backend->device_error, sizeof(uint32_t))
+        || CUDA_SUCCESS != cuMemsetD32(backend->device_error, MPI_SUCCESS, 1)
+        || CUDA_SUCCESS != cuStreamCreate(&backend->error_stream, CU_STREAM_NON_BLOCKING)) {
+        goto fail;
+    }
     for (size_t i = 0; i < capacity; ++i) {
         struct ompi_stream_cuda_op *op = &backend->slots[i];
         op->gate = &backend->words[i + 1];
@@ -143,6 +172,12 @@ void ompi_stream_cuda_destroy(struct ompi_stream_cuda *backend)
             }
         }
     }
+    if (NULL != backend->error_stream) {
+        (void) cuStreamDestroy(backend->error_stream);
+    }
+    if (0 != backend->device_error) {
+        (void) cuMemFree(backend->device_error);
+    }
     if (NULL != backend->words) {
         (void) cuMemFreeHost((void *) backend->words);
     }
@@ -166,10 +201,11 @@ int ompi_stream_cuda_check(struct ompi_stream_cuda *backend)
     return MPI_SUCCESS;
 }
 
-/* Enqueue the readiness marker AND the return gate before host return. Never
- * recycle a gate merely because its CPU publisher has signalled it: the GPU
- * must have passed its trailing event. Partially recorded failures quarantine
- * the slot until host synchronization and open any gate already submitted. */
+/* Enqueue the readiness marker, and for a blocking operation the gate, before
+ * host return. Never recycle a gate merely because its CPU publisher has
+ * signalled it: the GPU must have passed its trailing event. Partially recorded
+ * failures quarantine the slot until host synchronization and open any gate
+ * already submitted. */
 int ompi_stream_cuda_prepare(struct ompi_stream_cuda *backend, bool blocking,
                              const void *buffer, MPIX_Stream_status *status,
                              struct ompi_stream_cuda_op **output)
@@ -221,12 +257,19 @@ int ompi_stream_cuda_prepare(struct ompi_stream_cuda *backend, bool blocking,
     op->device_buffer = device_buffer;
     op->ready = false;
     atomic_store_explicit(op->gate, 0, memory_order_release);
+    /* Only a blocking operation holds later GPU work. A nonblocking one records
+     * its readiness, so the worker starts it after earlier GPU work, and lets
+     * later GPU work run: as with MPI, that work must not touch its buffers
+     * until a wait, and the wait is the operation that holds the stream. */
     if (CUDA_SUCCESS != cuEventRecord(op->ready_event, backend->native)
-        || CUDA_SUCCESS != cuStreamWaitValue32(backend->native, op->device_gate, 1, CU_STREAM_WAIT_VALUE_EQ)
-        || CUDA_SUCCESS != cuEventRecord(op->passed_event, backend->native)) {
+        || (blocking
+            && (CUDA_SUCCESS != cuStreamWaitValue32(backend->native, op->device_gate, 1, CU_STREAM_WAIT_VALUE_EQ)
+                || CUDA_SUCCESS != cuEventRecord(op->passed_event, backend->native)))) {
         uint32_t expected = MPI_SUCCESS;
-        atomic_compare_exchange_strong_explicit(&backend->words[0], &expected, MPI_ERR_OTHER,
-                                                memory_order_release, memory_order_relaxed);
+        if (atomic_compare_exchange_strong_explicit(&backend->words[0], &expected, MPI_ERR_OTHER,
+                                                    memory_order_release, memory_order_relaxed)) {
+            stream_cuda_publish_error(backend);
+        }
         atomic_store_explicit(op->gate, 1, memory_order_release);
         op->orphan = true;
         atomic_store_explicit(&backend->failed, true, memory_order_release);
@@ -278,8 +321,9 @@ int ompi_stream_cuda_ready(struct ompi_stream_cuda *backend,
     return MPI_ERR_OTHER;
 }
 
-/* CPU publication opens a nonblocking operation at initiation/activation, or
- * a blocking operation at terminal completion, including communication errors. */
+/* CPU publication opens a blocking operation's gate at terminal completion,
+ * including communication errors. Nonblocking operations enqueue no gate, so
+ * their publication at initiation/activation has no GPU waiter. */
 void ompi_stream_cuda_publish(struct ompi_stream_cuda_op *op, bool terminal)
 {
     if (op->blocking == terminal) {
@@ -301,10 +345,12 @@ int ompi_stream_cuda_flush(struct ompi_stream_cuda *backend, struct ompi_stream_
 }
 
 /* Called under the history lock only after MPI completion and queue passage.
- * Reuse follows GPU passage as well, preventing a flag-reset/old-wait race. */
+ * Reuse follows GPU passage of the gate, or of the readiness event for an
+ * ungated nonblocking operation, preventing a flag-reset/old-wait race. */
 bool ompi_stream_cuda_retire(struct ompi_stream_cuda *backend, struct ompi_stream_cuda_op *op, bool drained)
 {
-    if (!drained && CUDA_SUCCESS != cuEventQuery(op->passed_event)) {
+    if (!drained
+        && CUDA_SUCCESS != cuEventQuery(op->blocking ? op->passed_event : op->ready_event)) {
         return false;
     }
     op->next = backend->free;
@@ -338,12 +384,13 @@ int ompi_stream_cuda_synchronize(struct ompi_stream_cuda *backend)
 void ompi_stream_cuda_error(struct ompi_stream_cuda *backend, int error)
 {
     atomic_store_explicit(&backend->words[0], (uint32_t) error, memory_order_release);
+    stream_cuda_publish_error(backend);
 }
 
-/* Device alias is borrowed with the stream's lifetime, and is read-only to kernels. */
+/* Device word is borrowed with the stream's lifetime, and is read-only to kernels. */
 const int *ompi_stream_cuda_error_pointer(struct ompi_stream_cuda *backend)
 {
-    return (const int *) (uintptr_t) backend->device_words;
+    return (const int *) (uintptr_t) backend->device_error;
 }
 #else
 /* Keep the public API linkable in CPU-only and older-toolkit builds. No CUDA
