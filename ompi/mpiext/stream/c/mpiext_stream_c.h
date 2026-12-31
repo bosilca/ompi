@@ -37,6 +37,13 @@ typedef struct MPIX_Stream_status {
 #define MPIX_STREAM_OPS_STREAM     (UINT64_C(1) << 0)
 #define MPIX_STREAM_OPS_DEPENDENCY (UINT64_C(1) << 1)
 #define MPIX_STREAM_OPS_COMPLETION (UINT64_C(1) << 2)
+/* Point-to-point only: the caller asserts that nothing was enqueued on the
+ * underlying native stream since the previous operation on this MPIX stream,
+ * so this operation shares that operation's stream position. A CUDA stream
+ * then records no readiness marker for it. A false assertion is erroneous:
+ * the operation may start before the work enqueued in between. CPU streams
+ * ignore the flag. */
+#define MPIX_STREAM_OPS_CONTIGUOUS (UINT64_C(1) << 3)
 
 struct stream_ops_args_v1 {
     uint64_t flags;

@@ -17,7 +17,7 @@ int ompi_stream_cuda_create(struct CUstream_st *native, size_t capacity,
                             struct ompi_stream_cuda **backend);
 void ompi_stream_cuda_destroy(struct ompi_stream_cuda *backend);
 int ompi_stream_cuda_check(struct ompi_stream_cuda *backend);
-int ompi_stream_cuda_prepare(struct ompi_stream_cuda *backend, bool blocking,
+int ompi_stream_cuda_prepare(struct ompi_stream_cuda *backend, bool blocking, bool contiguous,
                              const void *buffer, MPIX_Stream_status *status,
                              struct ompi_stream_cuda_op **operation);
 int ompi_stream_cuda_enter(struct ompi_stream_cuda *backend);

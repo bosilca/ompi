@@ -85,6 +85,25 @@ polls periodically until destroyed; choosing a shorter sleep trades idle CPU
 time for response latency. This policy does not change callback ordering or
 the communication worker's OPAL yield policy.
 
+CUDA streams register two parameters of their own on the first CUDA stream
+creation, also fixed for the process:
+
+* ``mpix_stream_cuda_readiness``: how the communication worker detects that
+  the native stream reached an operation, default ``event``. ``event``
+  queries each operation's CUDA event. ``scan`` relies on events completing
+  in stream order: once the oldest pending operation's event has completed,
+  it queries later events, newest first, and one completed query marks every
+  earlier operation ready. ``counter`` replaces the events with a stream
+  memory write of a sequence number, which the worker reads from host memory.
+  Querying a completed event costs the worker about a microsecond; the
+  counter write costs the submitting thread about as much, and also costs
+  time on the GPU.
+* ``mpix_stream_cuda_scan_window``: positive number of queued operations,
+  starting with the oldest pending one, that a ``scan`` check may query,
+  default ``16``.
+
+An invalid value makes CUDA stream creation fail.
+
 Ordinary worker execution, completion delivery and cross-queue gates do not
 acquire a shared stream mutex. A separate control lock protects submission,
 descriptor reclamation and explicit capacity queries, including queries from
@@ -358,8 +377,16 @@ or ``MPIX_STREAM_REQUEST_NULL`` adds no start dependency.
 ``MPIX_STREAM_OPS_COMPLETION`` selects a non-NULL output pointer and is
 permitted only on nonblocking communication and on the join form of
 ``MPIX_Waitall``. Blocking communication rejects the bit even if the
-pointer is NULL. Unselected fields are ignored. Unknown flags reject
-submission. Validation rejection leaves outputs and the execution sequence unchanged. A CUDA
+pointer is NULL. ``MPIX_STREAM_OPS_CONTIGUOUS``, accepted on all four
+point-to-point calls, asserts that nothing was enqueued on the native stream
+since the previous operation submitted to this MPIX stream. The operation then
+shares that operation's readiness marker: a CUDA stream records none for it,
+and the communication worker starts it without another readiness query once
+the shared position is known to be reached. The marker after a blocking
+operation's gate is never shared, so such an operation records its own. A
+false assertion is erroneous: the operation may start before the work enqueued
+in between. CPU streams ignore the bit. Unselected fields are ignored. Unknown
+flags reject submission. Validation rejection leaves outputs and the execution sequence unchanged. A CUDA
 driver failure partway through recording a gate can leave native CUDA commands
 queued; the wrapper retains their storage and enters error mode.
 

@@ -40,7 +40,7 @@ struct MPIX_Stream_request_handle {
     atomic_size_t remaining;
     atomic_bool executed, complete;
     atomic_int error;
-    bool exported, blocking, posted, reported, revoked;
+    bool exported, blocking, posted, reported, revoked, contiguous;
     enum stream_kind kind;
     struct stream_dependency *dependencies;
     _Atomic(struct stream_dependency *) dependents;
@@ -720,7 +720,7 @@ static int stream_submit(MPIX_Stream stream, const struct MPIX_Stream_request_ha
     }
     if (NULL != stream->cuda) {
         stream->cuda_drained = false;
-        error = ompi_stream_cuda_prepare(stream->cuda, request->blocking,
+        error = ompi_stream_cuda_prepare(stream->cuda, request->blocking, request->contiguous,
                                          mpi && MPI_PROC_NULL != request->peer && 0 < request->count
                                              ? request->buffer : NULL,
                                          request->status, &request->cuda);
@@ -1126,7 +1126,7 @@ static int stream_p2p(void *buffer, int count, MPI_Datatype datatype, int peer, 
                       const char *function)
 {
     int error = MPI_SUCCESS;
-    uint64_t allowed = MPIX_STREAM_OPS_STREAM | MPIX_STREAM_OPS_DEPENDENCY;
+    uint64_t allowed = MPIX_STREAM_OPS_STREAM | MPIX_STREAM_OPS_DEPENDENCY | MPIX_STREAM_OPS_CONTIGUOUS;
     if (!blocking) {
         allowed |= MPIX_STREAM_OPS_COMPLETION;
     }
@@ -1154,6 +1154,7 @@ static int stream_p2p(void *buffer, int count, MPI_Datatype datatype, int peer, 
     }
     const struct MPIX_Stream_request_handle operation = {
         .kind = receive ? STREAM_RECV : STREAM_SEND, .blocking = blocking,
+        .contiguous = 0 != (args->flags & MPIX_STREAM_OPS_CONTIGUOUS),
         .buffer = buffer, .count = count, .datatype = datatype, .peer = peer,
         .tag = tag, .comm = comm, .status = status,
     };

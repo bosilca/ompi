@@ -39,9 +39,13 @@ unrelated communication. An optional dependency gates the current start.
 
 ``args`` must select ``MPIX_STREAM_OPS_STREAM``. All four operations allow
 ``MPIX_STREAM_OPS_DEPENDENCY``. Only Isend/Irecv allow
-``MPIX_STREAM_OPS_COMPLETION``, with a non-NULL output pointer. Unselected
-fields are ignored; unknown flags and a completion flag on a blocking call
-are errors. The stream and selected values are copied at acceptance. A
+``MPIX_STREAM_OPS_COMPLETION``, with a non-NULL output pointer. All four
+allow ``MPIX_STREAM_OPS_CONTIGUOUS``, which asserts that nothing was enqueued
+on the underlying native stream since the previous operation on this MPIX
+stream; a CUDA stream then reuses that operation's readiness marker instead of
+recording one. A false assertion is erroneous, and CPU streams ignore the bit.
+Unselected fields are ignored; unknown flags and a completion flag on a
+blocking call are errors. The stream and selected values are copied at acceptance. A
 completion token is written at acceptance; on asynchronous streams its operation
 can complete later.
 Rejection leaves output handles unchanged.
