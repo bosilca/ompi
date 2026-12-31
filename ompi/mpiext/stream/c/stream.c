@@ -326,6 +326,17 @@ static void stream_poll(MPIX_Stream stream)
             (void) ompi_comm_revoke_internal(request->comm);
         }
 #endif
+        /* Testing an unfinished request calls opal_progress; the worker already
+         * progresses once per pass, so test only finished requests. Under ULFM
+         * the failure check completes requests that can no longer finish. */
+        bool finished = REQUEST_COMPLETE(request->mpi_request);
+#if OPAL_ENABLE_FT_MPI
+        finished = finished || ompi_request_is_failed(request->mpi_request);
+#endif
+        if (!finished) {
+            link = &request->notify_next;
+            continue;
+        }
         int complete = 0;
         ompi_status_public_t status;
         int error = ompi_request_test(&request->mpi_request, &complete, &status);
