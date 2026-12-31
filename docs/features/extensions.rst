@@ -48,6 +48,13 @@ functions it offers:
   datatypes corresponding to short / half-precision floating point C
   and C++ language types, when such types are available.
 
+* :doc:`stream </features/extension-stream>`: An explicitly enabled CPU/CUDA
+  stream prototype for point-to-point communication, dependencies, joins
+  and ordered callbacks. Requires pthreads; asynchronous streams require
+  ``MPI_THREAD_MULTIPLE``. A blocking creation option executes on the caller
+  without worker threads. CUDA wrappers borrow a native nonblocking stream,
+  with no CPU executor, and require CUDA 12+.
+
 * :doc:`example </features/extension-example>`: A non-functional
   extension whose only purpose is to demonstrate how to create a new
   Open MPI extension.
@@ -57,6 +64,7 @@ functions it offers:
 
    extension-affinity
    extension-shortfloat
+   extension-stream
    extension-example
 
 Compiling the extensions
@@ -66,8 +74,8 @@ Most Open MPI extensions are enabled by default; the exceptions are
 extensions that require functionality not present in your build
 environment (for example, ``shortfloat`` is only built when the
 compiler provides a suitable short / half-precision floating point
-type) and the developer-only ``example`` extension (which is only
-built when explicitly requested).
+type), the CPU/CUDA ``stream`` prototype and the developer-only ``example``
+extension (which are only built when explicitly requested).
 
 The set of extensions to build is selected at configure time:
 

@@ -704,3 +704,12 @@ ompi/mpi/fortran/use-mpi-ignore-tkr/*_generated.F90
 ompi/mpi/fortran/use-mpi-ignore-tkr/base/*_generated.c
 
 .vscode/
+
+# Stream extension tests, examples and generated PTX header.
+ompi/mpiext/stream/c/stream_cpu
+ompi/mpiext/stream/c/stream_cuda
+ompi/mpiext/stream/c/jacobi_stream
+ompi/mpiext/stream/c/jacobi_stream_cuda
+ompi/mpiext/stream/c/jacobi_cuda_math
+ompi/mpiext/stream/c/jacobi_cuda_ptx.h
+ompi/mpiext/stream/c/stream_sync

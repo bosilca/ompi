@@ -96,3 +96,24 @@ feature macro documented in the relevant man page (for example,
 ```
 
 In the catalog these records have `"kind": "extension"`.
+
+The opt-in `stream` C extension (`OMPI_HAVE_MPI_EXT_STREAM`) orders
+point-to-point communication with CPU callbacks or work on a borrowed
+nonblocking CUDA stream. Include `mpi-ext.h` after `mpi.h`. Asynchronous
+streams require `MPI_THREAD_MULTIPLE` and share one MPI progress thread.
+Only the creating thread may submit work. `MPIX_STREAM_CREATE_BLOCKING`
+selects a CPU stream that completes every operation on the caller.
+
+On asynchronous streams, the return code reports submission status.
+`MPIX_Send_stream` and `MPIX_Recv_stream` hold later work until their own
+completion. The I-forms allow it to proceed after initiation. Use a
+completion token to order a dependent operation or `MPIX_Ifence_stream`
+to capture all preceding communication. `MPIX_Wait` and `MPIX_Waitall`
+order subsequent work on the stream. Requesting a completion token from
+`MPIX_Waitall` makes it a nonblocking join. `MPIX_Stream_synchronize`
+waits on the host and reports any sticky execution error.
+
+`MPIX_Stream_create_cuda` requires CUDA 12 or later. Device buffers need
+CUDA-aware Open MPI and a compatible transport. The MPI worker initiates
+communication on the host. See `features/extension-stream` for buffer
+lifetimes, capacity, error handling and the Jacobi example.

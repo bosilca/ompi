@@ -561,4 +561,22 @@ MPI API manual pages (section 3)
    MPIX_Comm_shrink.3.rst
    MPIX_Query_cuda_support.3.rst
    MPIX_Query_rocm_support.3.rst
+   MPIX_Stream_create.3.rst
+   MPIX_Stream_create_cuda.3.rst
+   MPIX_Stream_get_cuda_error.3.rst
+   MPIX_STREAM_CREATE_BLOCKING.3.rst
+   MPIX_Stream_get_capacity.3.rst
+   MPIX_Stream_get_error.3.rst
+   MPIX_Stream_enqueue.3.rst
+   MPIX_Stream_synchronize.3.rst
+   MPIX_Stream_destroy.3.rst
+   MPIX_Stream_request_free.3.rst
+   MPIX_Send_stream.3.rst
+   MPIX_Isend_stream.3.rst
+   MPIX_Recv_stream.3.rst
+   MPIX_Irecv_stream.3.rst
+   MPIX_Fence_stream.3.rst
+   MPIX_Ifence_stream.3.rst
+   MPIX_Wait.3.rst
+   MPIX_Waitall.3.rst
    OMPI_Affinity_str.3.rst

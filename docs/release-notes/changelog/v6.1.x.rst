@@ -8,6 +8,12 @@ Open MPI version v6.1.0
 --------------------------
 :Date: ...fill me in...
 
+- Added the experimental ``stream`` C extension, enabled with
+  ``--enable-mpi-ext=stream``.  Applications can order point-to-point
+  communication with CPU callbacks or work on an existing CUDA stream.
+  Asynchronous streams share an MPI progress thread and support explicit
+  dependencies, waits and communication fences.
+
 - The CUDA accelerator component now uses GDRCopy, when its library
   and the ``gdrdrv`` driver are present, for small copies between host
   and device memory, instead of a copy on a CUDA stream.  The library is
@@ -32,7 +38,7 @@ Open MPI version v6.1.0
   ``libgdrapi.so.2``, then ``libgdrapi.so``, is used, if it reports
   version 2.x.  ``--mca accelerator_base_verbose 10`` tells whether
   GDRCopy is in use and, if not, why.
-=======
+
 - Packing and unpacking non-contiguous data that lives in accelerator
   (GPU) memory is much faster.  The datatype engine now enqueues the
   copies on a stream and waits once, and moves strided data with a

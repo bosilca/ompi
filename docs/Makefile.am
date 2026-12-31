@@ -666,6 +666,24 @@ OMPI_MAN3 = \
         MPIX_Comm_shrink.3 \
         MPIX_Query_cuda_support.3 \
         MPIX_Query_rocm_support.3 \
+        MPIX_Fence_stream.3 \
+        MPIX_Ifence_stream.3 \
+        MPIX_Irecv_stream.3 \
+        MPIX_Isend_stream.3 \
+        MPIX_Recv_stream.3 \
+        MPIX_STREAM_CREATE_BLOCKING.3 \
+        MPIX_Send_stream.3 \
+        MPIX_Stream_create.3 \
+        MPIX_Stream_create_cuda.3 \
+        MPIX_Stream_destroy.3 \
+        MPIX_Stream_enqueue.3 \
+        MPIX_Stream_get_capacity.3 \
+        MPIX_Stream_get_cuda_error.3 \
+        MPIX_Stream_get_error.3 \
+        MPIX_Stream_request_free.3 \
+        MPIX_Stream_synchronize.3 \
+        MPIX_Wait.3 \
+        MPIX_Waitall.3 \
         OMPI_Affinity_str.3
 
 OMPI_MAN7 = \
