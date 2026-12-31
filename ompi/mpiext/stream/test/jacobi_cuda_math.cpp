@@ -22,10 +22,8 @@
  * CPU. This is not a GPU, memory-ordering, barrier or CUDA-stream simulation. */
 #define __global__
 #define __device__
-#define __shared__ static
 struct index3 { unsigned int x; };
 static index3 blockIdx, threadIdx, blockDim;
-static void __syncthreads() {} /* Threads visit each block in increasing index order. */
 #include "../examples/jacobi_cuda_kernels.cu"
 
 typedef void (*kernel_fn)(const double *, double *, int, int, double *, double *, double *, double *, const int *);

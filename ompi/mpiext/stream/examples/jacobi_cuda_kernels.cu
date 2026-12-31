@@ -5,16 +5,14 @@
  * SPDX-License-Identifier: BSD-3-Clause-Open-MPI
  */
 
-/* Every schedule reads a mapped error word, including an immutable zero for
- * Traditional. All threads reach the barrier before testing their work index. */
+/* Every schedule passes a device error word, including an immutable zero for
+ * Traditional. MPI publishes an error before opening the gate a kernel waits
+ * behind, so a plain load at kernel start observes it. Each thread issues that
+ * load with its stencil operands and tests it only before storing: the check
+ * never delays the work, and all threads of a warp share one cached access. */
 static __device__ bool jacobi_failed(const int *error)
 {
-    __shared__ int failed;
-    if (0 == threadIdx.x) {
-        failed = *(const volatile int *) error;
-    }
-    __syncthreads();
-    return 0 != failed;
+    return 0 != *error;
 }
 
 /* Pack all four faces into independent send buffers; never send from a grid
@@ -24,17 +22,22 @@ extern "C" __global__ void jacobi_pack(const double *in, double *out, int nx, in
                                       double *east, const int *error)
 {
     (void) out;
-    if (jacobi_failed(error)) {
-        return;
-    }
     unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < (unsigned int) nx) {
-        north[i] = in[i];
-        south[i] = in[(unsigned long long) (ny - 1) * nx + i];
+        double n = in[i], s = in[(unsigned long long) (ny - 1) * nx + i];
+        if (jacobi_failed(error)) {
+            return;
+        }
+        north[i] = n;
+        south[i] = s;
     }
     if (i < (unsigned int) ny) {
-        west[i] = in[(unsigned long long) i * nx];
-        east[i] = in[(unsigned long long) i * nx + nx - 1];
+        double w = in[(unsigned long long) i * nx], e = in[(unsigned long long) i * nx + nx - 1];
+        if (jacobi_failed(error)) {
+            return;
+        }
+        west[i] = w;
+        east[i] = e;
     }
 }
 
@@ -45,16 +48,17 @@ extern "C" __global__ void jacobi_interior(const double *in, double *out, int nx
                                           double *east, const int *error)
 {
     (void) north; (void) south; (void) west; (void) east;
-    if (jacobi_failed(error)) {
-        return;
-    }
     unsigned int cell = blockIdx.x * blockDim.x + threadIdx.x;
     if (cell >= (unsigned int) (nx - 2) * (ny - 2)) {
         return;
     }
     int x = 1 + cell % (nx - 2), y = 1 + cell / (nx - 2);
     unsigned long long i = (unsigned long long) y * nx + x;
-    out[i] = 0.25 * (in[i - nx] + in[i + nx] + in[i - 1] + in[i + 1]);
+    double value = 0.25 * (in[i - nx] + in[i + nx] + in[i - 1] + in[i + 1]);
+    if (jacobi_failed(error)) {
+        return;
+    }
+    out[i] = value;
 }
 
 /* Enumerate only boundary cells, without duplicating corners or scanning the
@@ -63,9 +67,6 @@ extern "C" __global__ void jacobi_boundary(const double *in, double *out, int nx
                                           double *north, double *south, double *west,
                                           double *east, const int *error)
 {
-    if (jacobi_failed(error)) {
-        return;
-    }
     unsigned int cell = blockIdx.x * blockDim.x + threadIdx.x;
     unsigned int rows = (unsigned int) nx * (1 < ny ? 2 : 1);
     unsigned int sides = 1 < nx ? 2 : 1;
@@ -87,5 +88,9 @@ extern "C" __global__ void jacobi_boundary(const double *in, double *out, int nx
     double s = ny - 1 == y ? south[x] : in[i + nx];
     double w = 0 == x ? west[y] : in[i - 1];
     double e = nx - 1 == x ? east[y] : in[i + 1];
-    out[i] = 0.25 * (n + s + w + e);
+    double value = 0.25 * (n + s + w + e);
+    if (jacobi_failed(error)) {
+        return;
+    }
+    out[i] = value;
 }

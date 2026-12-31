@@ -30,7 +30,7 @@ struct jacobi_cuda {
     CUdeviceptr grid[2];
     CUevent *finished;
     size_t event_count;
-    int *zero_host;
+    CUdeviceptr zero;
     const int *error, *zero_device;
 };
 
@@ -97,11 +97,9 @@ static void jacobi_cuda_setup(struct jacobi_cuda *cuda, struct phase phase[2],
             phase[parity].recv[d] = (double *) (uintptr_t) recv;
         }
     }
-    CUDA_CHECK(cuMemHostAlloc((void **) &cuda->zero_host, sizeof(int), CU_MEMHOSTALLOC_DEVICEMAP));
-    *cuda->zero_host = MPI_SUCCESS;
-    CUdeviceptr zero;
-    CUDA_CHECK(cuMemHostGetDevicePointer(&zero, cuda->zero_host, 0));
-    cuda->zero_device = (const int *) (uintptr_t) zero;
+    CUDA_CHECK(cuMemAlloc(&cuda->zero, sizeof(int)));
+    CUDA_CHECK(cuMemsetD32(cuda->zero, MPI_SUCCESS, 1));
+    cuda->zero_device = (const int *) (uintptr_t) cuda->zero;
     cuda->event_count = batch_steps + 1;
     cuda->finished = calloc(cuda->event_count, sizeof(*cuda->finished));
     if (NULL == cuda->finished) {
@@ -157,7 +155,7 @@ static void jacobi_cuda_cleanup(struct jacobi_cuda *cuda, struct phase phase[2])
         }
         CUDA_CHECK(cuMemFree(cuda->grid[parity]));
     }
-    CUDA_CHECK(cuMemFreeHost(cuda->zero_host));
+    CUDA_CHECK(cuMemFree(cuda->zero));
     CUDA_CHECK(cuModuleUnload(cuda->module));
     CUDA_CHECK(cuStreamDestroy(cuda->native));
 }

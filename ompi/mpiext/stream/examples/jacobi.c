@@ -329,6 +329,26 @@ static void enqueue_steps_ifence(struct phase phase[2], int steps,
     }
 }
 
+/* UCX initializes its CUDA support lazily, on the first communication with a
+ * peer, and that initialization can wait for the whole device. Run there, from
+ * the progress thread, it waits forever on a stream held by an MPIX gate.
+ * Exchange every halo buffer once with regular MPI before any stream exists. */
+static void exchange_halos(struct phase phase[2], const int peer[DIRECTIONS], MPI_Comm comm)
+{
+    for (int parity = 0; parity < 2; ++parity) {
+        struct phase *p = &phase[parity];
+        MPI_Request requests[2 * DIRECTIONS];
+        for (int d = 0; d < DIRECTIONS; ++d) {
+            int count = d < WEST ? p->nx : p->ny;
+            CHECK(MPI_Irecv(p->recv[d], count, MPI_DOUBLE, peer[d], opposite[d],
+                            comm, &requests[d]));
+            CHECK(MPI_Isend(p->send[d], count, MPI_DOUBLE, peer[d], d, comm,
+                            &requests[DIRECTIONS + d]));
+        }
+        CHECK(MPI_Waitall(2 * DIRECTIONS, requests, MPI_STATUSES_IGNORE));
+    }
+}
+
 /* Sequential host baseline: ordinary MPI completes before computation.
  * CUDA needs its native stream, but this schedule never creates an MPIX stream. */
 static void enqueue_steps_traditional(struct phase phase[2], int steps,
@@ -569,6 +589,7 @@ int main(int argc, char **argv)
     struct jacobi_cuda cuda = {0};
     if (use_cuda) {
         jacobi_cuda_setup(&cuda, phase, batch_steps, device);
+        exchange_halos(phase, peer, cart);
     }
 #endif
     if (0 == rank) {

@@ -89,6 +89,8 @@ and requires CUDA-aware Open MPI; ``--host-buffers`` uses mapped pinned host
 buffers to exercise GPU stream ordering with CPU-only MPI. Add ``--with-ft ulfm``
 to mpirun and ``--test-ulfm`` to the program to check revoked-communicator error
 propagation into a kernel, local error no-ops, and native-stream survival.
+Before creating the CUDA stream, the test exchanges one regular message with
+its peer so that UCX initializes its CUDA support outside a gated stream.
 
 Coverage includes repeated event/gate reuse, request forwarding, prefix fences,
 nonblocking Waitall joins, operation-local blocking send completion, status,

@@ -121,6 +121,12 @@ int main(int argc, char **argv)
     CUDA_CHECK(cuMemAlloc(&result, 2 * sizeof(int)));
     void *send_buffer = host_buffers ? (void *) host : (void *) (uintptr_t) send;
     void *recv_buffer = host_buffers ? (void *) (host + 1) : (void *) (uintptr_t) recv;
+    /* UCX initializes its CUDA support lazily, on the first communication with
+     * a peer, and that initialization can wait for the whole device. Run there,
+     * from the progress thread, it waits forever on a stream held by an MPIX
+     * gate. Exchange a regular message before any CUDA stream exists. */
+    MPI_CHECK(MPI_Sendrecv(send_buffer, 1, MPI_INT, 1 - rank, 1, recv_buffer, 1, MPI_INT,
+                           1 - rank, 1, MPI_COMM_WORLD, MPI_STATUS_IGNORE));
     MPIX_Stream stream;
     MPI_CHECK(MPIX_Stream_create_cuda(native, 16, &stream));
     const int *device_error;

@@ -25,7 +25,9 @@ with CUDA-aware Open MPI and the ``stream,cuda`` extensions enabled::
 The example fails explicitly if CUDA is requested from the CPU-only
 executable, if Open MPI is not CUDA-aware, or if no suitable GPU is visible.
 It never silently substitutes CPU computation. The CUDA stream backend's
-transport and device requirements also apply.
+transport and device requirements also apply. In particular, before the first
+schedule creates a stream, CUDA mode exchanges every halo buffer once with
+regular MPI, so that UCX initializes its CUDA support outside a gated stream.
 
 By default each rank selects ``node_local_rank % visible_device_count``. A
 rank's ``CUDA_VISIBLE_DEVICES`` setting determines its visible device list;
@@ -57,9 +59,11 @@ the last update. Thus its host waits are explicit and communication does not
 overlap stencil computation.
 
 All three cases launch identical kernels with the same 256-thread blocks and
-arithmetic. Empty interiors are skipped consistently. Every block checks a mapped
-error word before updating cells; Traditional uses an immutable success word,
-and MPIX cases use their stream's live error state. GPU kernels are built without
+arithmetic. Empty interiors are skipped consistently. Every thread checks an
+error word before storing a cell; Traditional uses an immutable success word,
+and MPIX cases use their stream's error state. Both words are in device memory,
+and threads load them alongside their stencil operands, so the check does not
+delay the computation. GPU kernels are built without
 floating-point multiply/add contraction. Identical work does not guarantee
 identical compute time under contention or frequency changes.
 
