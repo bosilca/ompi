@@ -81,9 +81,12 @@ CUDA STREAMS
 (or driver ``CUstream``) in the caller's current context. CUDA 12+ and
 ``MPI_THREAD_MULTIPLE`` are required. It creates no CPU executor. Launch kernels
 directly on the native stream; ``MPIX_Stream_enqueue`` is unsupported. The shared
-MPI worker observes CUDA readiness events and signals mapped-memory gates.
-I-forms permit passage after MPI initiation; blocking forms after their own
-terminal completion. Waits and fences retain their CPU-backend completion sets.
+MPI worker observes readiness markers on the native stream (see the
+``mpix_stream_cuda_readiness`` MCA parameter) and starts each operation once the
+stream reaches it. Only blocking forms and stream-side waits and fences put a
+mapped-memory gate on the native stream, which holds later kernels until that
+operation is terminal; I-forms add no gate. Waits and fences retain their
+CPU-backend completion sets.
 
 Device buffers require CUDA-aware Open MPI and a transport compatible with
 stream gates. Managed buffers are rejected; no staging is added by this backend.

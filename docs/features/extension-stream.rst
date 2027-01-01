@@ -44,9 +44,11 @@ Each consumer advances its own cursor. Sequence gates between the queues preserv
 API ordering: nonblocking communication permits passage after initiation,
 blocking communication after completion, and callbacks after return. Explicit
 start dependencies and join completion counters remain separate from these gates.
-The worker tests only active native requests and skips idle streams using queue
-queries. A pending gate holds that queue while other streams and MPI progress
-continue.
+The worker skips idle streams using queue queries. For active native requests it
+reads the completion flag and calls the request test only once a request has
+finished (or, under ULFM, has failed), so each worker pass calls
+``opal_progress`` once, however many requests are pending. A pending gate holds
+that queue while other streams and MPI progress continue.
 
 A private stream notification primitive provides atomic arm/query/signal paths.
 When its queue or an ordering gate prevents execution, the executor polls this
@@ -233,7 +235,10 @@ a gate holds the native stream, and both ranks hang.
 
 Launch kernels and CUDA copies directly on ``native``. The CPU callback API
 ``MPIX_Stream_enqueue`` is rejected for this backend. Before each accepted MPIX
-call returns to the host, it records a readiness event on ``native``. The shared
+call returns to the host, it records a readiness marker on ``native``: a CUDA
+event, or a sequence-number write in ``counter`` mode. A point-to-point call
+marked ``MPIX_STREAM_OPS_CONTIGUOUS`` records none and shares the previous
+operation's marker. The shared
 worker queries readiness without waiting, so it starts an operation only after
 all earlier work on ``native`` has finished, applies existing request
 dependencies, and initiates MPI. It services joins too, and establishes the
@@ -334,10 +339,29 @@ exchange; only the stream-side wait holds the boundary update.
 The driver-API regression in ``ompi/mpiext/stream/test/stream_cuda.c`` includes a
 small embedded PTX kernel, so compiling it does not require ``nvcc``. It exercises
 receive-to-send dependencies, Ifence and Waitall joins, operation-local blocking
-completion, mapped status, gate reuse, capture rejection, borrowed ownership,
-and optional ULFM error draining. Both backend configurations passed the CPU
-regressions. The GPU test was compiled only. **CUDA execution, GPU ordering,
-transport visibility and GPU performance have not been validated on hardware.**
+completion, mapped status, gate reuse, contiguous operations, capture
+rejection, borrowed ownership, and optional ULFM error draining. Both backend
+configurations passed the CPU regressions. The GPU test passes with host
+buffers, device buffers and ULFM on an 8-GPU DGX node using UCX. Other
+transports, particularly staging and IPC paths, have not been validated.
+
+The following costs were measured on that node and shape the schedules that
+perform well:
+
+* Querying a CUDA event that has completed costs the worker about 1.2
+  microseconds; a pending one about 0.1. ``MPIX_STREAM_OPS_CONTIGUOUS`` lets a
+  group of back-to-back operations share one marker and one successful query.
+* A gate's stream wait costs about 2 microseconds of GPU time even when it is
+  already satisfied, so each blocking operation or stream-side wait adds that
+  much to the GPU's critical path. A timing-enabled ``cuEventRecord`` costs
+  about 3 microseconds of GPU time; one recorded without timing costs
+  practically nothing.
+* A receive is started only when the native stream reaches its position. If
+  the matching message has already arrived, UCX copies it into the device
+  buffer on the shared worker while the receive is being posted, which delays
+  the operations queued behind it. Submitting receives as early as their
+  buffers allow, for example before a kernel that does not touch them, avoids
+  this.
 
 Driver contracts: `CUDA stream memory operations
 <https://docs.nvidia.com/cuda/cuda-driver-api/cuda_driver_api/group__CUDA__MEMOP.html>`_
@@ -590,7 +614,10 @@ modulo the visible count. The example requires CUDA-aware Open MPI and the
 
 The kernels compile to embedded PTX using NVRTC, without nvcc or GPU hardware;
 the generated executable links the CUDA driver. CPU reference checks and CPU
-execution of kernel arithmetic passed, including ASan/UBSan. GPU scheduling,
-numerical execution and performance remain unvalidated.
+execution of kernel arithmetic passed, including ASan/UBSan. On 8 GPUs of a DGX
+node with UCX, all three CUDA cases match the serial reference. The streamed
+cases are about 15% faster than Traditional on a 4096 x 4096 grid, where the
+interior kernel hides the exchange, but about 6 to 9 microseconds per step
+slower on small grids, where per-operation worker and GPU costs dominate.
 See ``ompi/mpiext/stream/examples/README.rst`` for build/run
 commands, timing definitions and synchronization details.
